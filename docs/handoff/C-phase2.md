@@ -42,7 +42,7 @@ animation.animate(run, out_path="results/animation.gif", step=5.0, fps=15)
 
 ## What I checked and results
 
-- `pytest tests/test_animation.py`: 10 passed (whole branch: 13 passed, 1 skipped; the skipped one is the model smoke test).
+- `pytest tests/test_animation.py`: 10 passed (whole branch: 19 passed, 1 skipped; the skipped one is the model smoke test). `tests/test_demo_model.py` checks that `pick_model` takes the real model only when the needed functions work, and that other errors are not hidden by falling back to the demo. Delete it together with `_demo_model.py`.
   - Hand example: the state at given times, a freed desk reused by the next passenger, events exactly at `t` applied, input order does not matter.
   - SimPy fixture: at every minute, nobody waits while a server is idle; in system + departed = arrived; incremental state = state from scratch; everyone has departed at the end.
   - GIF: frame count, the `+k` label for long queues, backend unchanged, the end state is the last frame.
