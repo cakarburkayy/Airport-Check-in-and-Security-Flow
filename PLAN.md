@@ -79,6 +79,10 @@ Sistemin tamamı için: sistemde ortalama kalış süresi ve sistemdeki zaman-or
 - **Simülasyon türü: terminating.** 3 tarayıcıda güvenlik kapasitesi (0,6 yolcu/dk) varış hızından (0,667 yolcu/dk) düşük, yani kuyruk sınırsız büyüyor ve kararlı durum yok. Bu yüzden terminal **1440 dk (1 gün)** yolcu kabul ediyor, sonra varışlar duruyor ve sistem boşalınca simülasyon bitiyor. Her replikasyon bir gün.
 - **Deneyler:** temel senaryo (5 masa, 3 tarayıcı) + 2×2 tam faktöriyel (masa {3,5} × tarayıcı {2,4}) = 5 konfigürasyon (`config.EXPERIMENTS`).
 - **İstatistik ayarları:** n₀ = 10, güven düzeyi %95, β = 1,0 dk, replikasyon r için tohum = 42 + r.
+- **Kararsız senaryolarda β:** 2–3 tarayıcıda güvenlik beklemesi çok büyük ve günden güne çok değişiyor, n* `MAX_REPLICATIONS` (1000) sınırını aşabilir (`run_experiments` bunu `n_star_reached = False` ile gösteriyor). Faz 2'de önce temel senaryoda n* ölçülür. Sınır aşılıyorsa kararsız senaryolar için **göreli hata** kullanılır: β = %5 × ortalama gecikme (n₀ koşudan). Kararlı senaryolarda β = 1,0 dk kalır. Hangi senaryoda hangisinin kullanıldığı ve gerekçesi notebook'ta yazılır.
+- **Metrikler olay bazlı ve kesin:** Maksimum kuyruk uzunluğu ve zaman-ortalamalı değerler (kuyruktaki ve sistemdeki kişi sayısı, kullanım oranı) `DT` örneklerinden **değil**, her durum değişikliğinde (varış, hizmet başlangıcı, hizmet bitişi) güncellenen sayaçlardan hesaplanır: maksimum o anda kontrol edilir, zaman ortalaması ∫Q(t)dt / `sim_end_time` integraliyle bulunur. Gerekçe: dakikada bir örnekleme, iki örnek arasındaki tepeleri kaçırır ve ortalamaları yaklaşık verir. `DT` örnekleri yalnızca B(t)/Q(t) grafikleri için kullanılır. Kontrol: Little yasası (kuyruktaki ortalama kişi ≈ λ × ortalama gecikme).
+- **Q(t) grafikleri:** Anlık kuyruk uzunluğunun yanında kümülatif zaman ortalaması da çizilir (proje metni "Time average number plots for each queue (Q(t) graphs)" diyor, iki okumayı da karşılıyoruz).
+- **Faktör analizi bütün çıktılara bakar:** 2×2 deneyde yalnız gecikmeler değil, Proje 2'nin bütün çıktıları raporlanır: check-in beklemesi, güvenlik beklemesi, sistemde toplam süre, maks. kuyruk uzunluğu (iki kuyruk), kullanım oranları (iki istasyon), zaman-ortalamalı kişi sayıları. Her biri için %95 güven aralığı, ana etkiler ve etkileşim, ayrıca senaryo farkları için güven aralığı (ör. "4 tarayıcı, güvenlik beklemesini X ± Y dk azaltıyor"). Maks. kuyruk için hem replikasyon ortalaması hem en büyük değer verilir.
 - **Doğrulama:** Kararlı istasyonlar (5 masalı check-in, 4 tarayıcılı güvenlik) teorik M/M/c (Erlang-C) değerleriyle karşılaştırılacak.
 - **Animasyon:** `RunResult.event_log` kaydı matplotlib animasyonuyla oynatılıyor (masalar, tarayıcılar, kuyruklar, saat), GIF/MP4 olarak kaydediliyor.
 - Varsayımlar: her istasyonda tek ortak FIFO kuyruk, istasyonlar arası yürüme süresi 0, herkes check-in yapıyor, kuyruktan ayrılan yok, arıza ve mola yok.
@@ -177,13 +181,15 @@ Her adım ya proje metninin doğrudan bir isteğini karşılıyor ya da sonuçla
 |---|---|---|
 | Event Graph | Proje metni istiyor | Tandem kuyruk: Arrival → StartCheckin → EndCheckin → StartSecurity → EndSecurity |
 | SimPy modeli | Proje metni istiyor | İki `simpy.Resource` (masalar, tarayıcılar), yolcu başına bir süreç, `Config` sınıfından parametreler |
-| Zaman-ortalamalı metrikler, B(t), Q(t) | Proje metni istiyor | Kuyruk uzunluğu ve meşgul sunucu sayısı her `DT` dakikada bir kaydedilir. Ortalamalar ve grafikler bu kayıtlardan çıkar. |
+| Zaman-ortalamalı metrikler, maks. kuyruk | Proje metni istiyor | Olay bazlı: her durum değişikliğinde zaman ağırlıklı alan (∫Q(t)dt, ∫B(t)dt) ve maksimum güncellenir, sonra `sim_end_time`'a bölünür. Little yasasıyla kontrol edilir. |
+| B(t), Q(t) grafikleri | Proje metni istiyor | Kuyruk uzunluğu ve meşgul sunucu sayısı her `DT` dakikada bir kaydedilir ve çizilir. Q(t) grafiğinde kümülatif zaman ortalaması çizgisi de olur. |
 | Terminating simülasyon, 1440 dk | Temel senaryo kararsız (Bölüm 2) | Varışlar 1440. dakikada durur, sistem boşalınca biter |
 | Bağımsız replikasyonlar + t güven aralığı | Proje metni istiyor | Her replikasyonun ortalaması bir gözlem: X̄ ± t(n−1, 1−α/2)·√(S²/n) |
-| β için replikasyon sayısı | Proje metni istiyor | n* = min{i ≥ n : t(i−1, 1−α/2)·√(S²/i) ≤ β}, sonra n* − n ek replikasyon |
-| 2×2 faktöriyel deney | Proje metni istiyor (faktörler) | Masa {3,5} × tarayıcı {2,4} + temel (5,3). Ana etkiler ve etkileşim tablosu + grafik. |
+| β için replikasyon sayısı | Proje metni istiyor | n* = min{i ≥ n : t(i−1, 1−α/2)·√(S²/i) ≤ β}, sonra n* − n ek replikasyon. n* sınırı aşarsa kararsız senaryolarda göreli hata (Bölüm 1, madde 6) |
+| 2×2 faktöriyel deney | Proje metni istiyor (faktörler, "key outcomes") | Masa {3,5} × tarayıcı {2,4} + temel (5,3). **Bütün çıktılar** için güven aralıkları, ana etkiler ve etkileşim tablosu + grafik, senaryo farkları için güven aralığı. |
 | Erlang-C doğrulaması | Modelin doğru çalıştığını göstermek | Kararlı istasyonlarda simülasyon beklemesi teorik M/M/c değeriyle karşılaştırılır |
 | Animasyon | ★ %10 bonus | `event_log` kaydını oynatan 2D matplotlib animasyonu |
+| Sunum slaytları | Proje metni istiyor (derste sunum) | Tasarım (event graph) + simülasyon + sonuçlar + animasyon demosu. Her kişi Faz 3'teki hattının slaytlarını hazırlar (Bölüm 5). |
 
 ---
 
@@ -221,7 +227,7 @@ Her adım ya proje metninin doğrudan bir isteğini karşılıyor ya da sonuçla
 
 | Kişi | Hat | Yapılacak | Faz sonunda teslim edilen |
 |---|---|---|---|
-| Burkay | A | Temel SimPy modeli: varış → check-in → güvenlik, 1440 dk sonra varış durur, sistem boşalınca biter. `PassengerRecord`, `event_log` doldurulur. `summarize` en az gecikme ve sistemde kalış sürelerini hesaplar. | `run_simulation()` çalışıyor, tek çalıştırmanın çıktısı yazdırılabiliyor |
+| Burkay | A | Temel SimPy modeli: varış → check-in → güvenlik, 1440 dk sonra varış durur, sistem boşalınca biter. `PassengerRecord`, `event_log` doldurulur. `summarize` en az gecikme ve sistemde kalış sürelerini hesaplar. Model, kuyruk uzunluklarının olay anında (her istek ve bırakma anında) izlenebileceği şekilde yazılır, çünkü maks. kuyruk ve zaman ortalamaları olay bazlı hesaplanacak (Bölüm 1, madde 6). | `run_simulation()` çalışıyor, tek çalıştırmanın çıktısı yazdırılabiliyor |
 | Nisa | B | `confidence_interval`, `required_replications` (iteratif n* formülü), `replicate`, `run_experiments`. Model hazır olmadığı için **sahte veriyle** (ör. rastgele sayılar) test edilir. | Fonksiyonlar sahte veriyle doğru sonuç veriyor, birim testleri var |
 | Ceren | C | Kavramsal model (varlıklar, kaynaklar, durum değişkenleri, varsayımlar), Event Graph çizimi, olayların durum değişikliği tablosu, notebook Bölüm 2–3 metni | `event_graph.png` + Bölüm 2–3 dolu |
 
@@ -234,8 +240,8 @@ Her adım ya proje metninin doğrudan bir isteğini karşılıyor ya da sonuçla
 
 | Kişi | Hat | Yapılacak | Faz sonunda teslim edilen |
 |---|---|---|---|
-| Ceren | A | Modeli event graph ile karşılaştır, `Monitor` (her `DT`'de Qc, Qs, Bc, Bs örneği), zaman-ortalamalı metrikler, kullanım oranları, maks. kuyruk uzunluğu, B(t)/Q(t) grafikleri | `summarize()` 10 metriğin hepsini veriyor, grafikler çiziliyor |
-| Burkay | B | Analiz fonksiyonlarını gerçek modele bağla. Temel senaryo: n₀ = 10 replikasyon, iki kuyruk için %95 güven aralığı, β için n*, n* replikasyonla güncellenmiş aralıklar | Bölüm 6–7 sonuçları (tablo) |
+| Ceren | A | Modeli event graph ile karşılaştır, `Monitor` (her `DT`'de Qc, Qs, Bc, Bs örneği, yalnız grafikler için), **olay bazlı** zaman-ortalamalı metrikler, kullanım oranları ve maks. kuyruk uzunluğu (Little yasası kontrolüyle), B(t)/Q(t) grafikleri (Q(t)'de kümülatif ortalama çizgisi) | `summarize()` 10 metriğin hepsini olay bazlı veriyor, grafikler çiziliyor |
+| Burkay | B | Analiz fonksiyonlarını gerçek modele bağla. Temel senaryo: n₀ = 10 replikasyon, iki kuyruk için %95 güven aralığı, β için n*, n* replikasyonla güncellenmiş aralıklar. Bütün senaryolarda n*'ı ölç; `MAX_REPLICATIONS` aşılıyorsa kararsız senaryolar için göreli hatayı `run_experiments`'e ekle. Çalışma süresini ölç (notebook "Restart & Run All" makul sürede bitmeli) | Bölüm 6–7 sonuçları (tablo), β kararı |
 | Nisa | C | ★ Animasyonun ilk çalışan sürümü: `event_log`'u oynatan matplotlib animasyonu (masalar, tarayıcılar, kuyruklar, saat) | İlk GIF |
 
 ### Devir 2 (8 Aralık)
@@ -248,11 +254,24 @@ Her adım ya proje metninin doğrudan bir isteğini karşılıyor ya da sonuçla
 | Kişi | Hat | Yapılacak | Faz sonunda teslim edilen |
 |---|---|---|---|
 | Nisa | A | Doğrulama: 5 masalı check-in ve 4 tarayıcılı güvenlik sonuçlarını Erlang-C teorik değerleriyle karşılaştır. Çalışma süresi ↔ ortalama bekleme grafiği (kararsızlığı gösterir). Kod yorumları ve temizlik. | Bölüm 4–5 son hali |
-| Ceren | B | 2×2 faktör deneyi (masa {3,5} × tarayıcı {2,4}) + temel senaryo, sonuç tablosu, ana etki / etkileşim grafikleri, yorum | Bölüm 8 son hali |
+| Ceren | B | 2×2 faktör deneyi (masa {3,5} × tarayıcı {2,4}) + temel senaryo: **bütün çıktılar** için güven aralıklı sonuç tablosu (maks. kuyrukta ortalama + en büyük değer), ana etki / etkileşim grafikleri, senaryo farkları için güven aralığı, yorum | Bölüm 8 son hali |
 | Burkay | C | ★ Animasyonu bitir (görsel düzen, hız, GIF/MP4), notebook Bölüm 9 | Bitmiş animasyon |
 
 ### Son (15 – 16 Aralık): birlikte bitirme
 Herkes birlikte: Bölüm 1 (amaç) ve 10 (sonuçlar, varsayımlar, kısıtlar), kodu notebook'a gömme, "Restart & Run All", planın sonundaki kontrol listesi, **16 Aralık teslim**.
+
+### Sunum (17 – 20 Aralık, ilk demo tarihinden önce)
+Sunum slaytları `docs/presentation/` altında. Herkes Faz 3'te çalıştığı hattın slaytlarını hazırlar:
+
+| Kişi | Slaytlar |
+|---|---|
+| Ceren | Problem, kavramsal model, Event Graph, 2×2 deney sonuçları ve yorumu |
+| Nisa | SimPy modeli, doğrulama (Erlang-C), kararsızlık bulgusu (çalışma süresi ↔ bekleme grafiği) |
+| Burkay | Replikasyon / güven aralığı / n* sonuçları, ★ animasyon demosu |
+
+20 Aralık'a kadar birlikte bir prova yapılır. Herkes her bölümü anlatabilecek durumda olmalı (hoca soru sorabilir).
+
+**Tarih kontrolü:** Hocanın duyurusunda tarihler "16 December 2025" diye geçiyor (büyük ihtimalle eski metinden kalma). Gerçek teslim ve demo tarihleri hocaya teyit edilir.
 
 ### Devir notu (her devirde zorunlu)
 Devreden kişi `docs/handoff/TEMPLATE.md` şablonunu kopyalayıp `docs/handoff/<hat>-phase<N>.md` (ör. `A-phase1.md`) dosyasını İngilizce doldurur ve hattının dalını PR olarak açar. **Devralan kişi PR'ı inceleyip birleştirir.** Devir böylece aynı zamanda kod incelemesi olur. Şablonun başlıkları:
@@ -287,9 +306,12 @@ Devreden kişi `docs/handoff/TEMPLATE.md` şablonunu kopyalayıp `docs/handoff/<
 - [ ] Event graph notebook'ta görünüyor ve SimPy koduyla birebir aynı olayları içeriyor
 - [ ] Bütün zorunlu metrikler **her iki** kuyruk/istasyon için var
 - [ ] B(t) ve Q(t) grafikleri her istasyon/kuyruk için var
-- [ ] Maksimum kuyruk uzunluğu raporlandı
+- [ ] Maksimum kuyruk uzunluğu raporlandı; maksimum ve zaman ortalamaları olay bazlı hesaplandı (örneklemeyle değil), Little yasası kontrolü yapıldı
+- [ ] Q(t) grafiklerinde kümülatif zaman ortalaması çizgisi var
 - [ ] n₀ replikasyonla %95 güven aralıkları, β için n*, n* replikasyonla güncellenmiş güven aralıkları var
-- [ ] 2×2 deney tablosu ve yorumu var
+- [ ] β'ya ulaşılamayan senaryo varsa (`n_star_reached = False`) ya da göreli hata kullanıldıysa notebook'ta açıkça yazıldı
+- [ ] 2×2 deney tablosu **bütün çıktılar** için güven aralıklarıyla ve yorumuyla var, senaryo farkları için güven aralığı var
 - [ ] Varsayımlar, kısıtlar ve terminating kararının gerekçesi yazıldı
 - [ ] Notebook "Restart & Run All" ile hatasız çalışıyor
 - [ ] ★ Animasyon (kesin yapılacak) bitti, notebook'ta ve demoda gösterilebilir
+- [ ] Sunum slaytları hazır, prova yapıldı
