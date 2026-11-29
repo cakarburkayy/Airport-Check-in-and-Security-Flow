@@ -83,23 +83,37 @@ def demo_summarize(run: RunResult) -> dict:
     }
 
 
-def pick_model(need_summarize: bool = True):
+# Metrics the draft notebooks read from summarize() (validation needs both delays)
+REQUIRED_METRICS = ("avg_delay_checkin", "avg_delay_security")
+
+
+def _demo(reason: str):
+    print(f"WARNING: using the TEMPORARY demo model, because the real model "
+          f"is not ready: {reason}")
+    return demo_run, demo_summarize, "TEMPORARY demo model"
+
+
+def pick_model(need_summarize: bool = True,
+               required_metrics=REQUIRED_METRICS):
     """Returns (sim_fn, summarize_fn, source).
 
-    The real model is used only if model.run_simulation (and, when
-    need_summarize, monitor.summarize) work on a short test run. Otherwise
-    the demo is used and a WARNING says which function is not ready, so a
-    missing piece inside the real model is never hidden silently. Always
-    check the printed source before using the results.
+    The real model is used only if model.run_simulation works on a short
+    test run and, when need_summarize, monitor.summarize works AND returns
+    every key in required_metrics. Otherwise the demo is used and a WARNING
+    says what is not ready, so a missing piece inside the real model is never
+    hidden silently. Other errors (real bugs) are raised, not hidden.
+    Always check the printed source before using the results.
     """
     from airport_sim import model, monitor
 
     try:
         run = model.run_simulation(Config(OPEN_TIME=30), 1)
         if need_summarize:
-            monitor.summarize(run)
-        return model.run_simulation, monitor.summarize, "real model"
+            stats = monitor.summarize(run)
     except NotImplementedError as err:
-        print(f"WARNING: using the TEMPORARY demo model, because the real model "
-              f"is not ready: NotImplementedError({err})")
-        return demo_run, demo_summarize, "TEMPORARY demo model"
+        return _demo(f"NotImplementedError({err})")
+    if need_summarize:
+        missing = [k for k in required_metrics if k not in stats]
+        if missing:
+            return _demo(f"monitor.summarize does not return {missing} yet")
+    return model.run_simulation, monitor.summarize, "real model"
