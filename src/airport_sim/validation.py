@@ -5,8 +5,8 @@ Owner: Lane A (Phase 3)
 Each station is an M/M/c queue when it is stable:
     * check-in: Poisson arrivals (rate lambda), c = N_DESKS, exponential service
     * security: by Burke's theorem the departure process of a stable M/M/c
-      queue is Poisson with the same rate, so security also sees Poisson
-      arrivals at rate lambda (c = N_SCANNERS).
+      queue in STEADY STATE is Poisson with the same rate, so in the long run
+      security also sees Poisson arrivals at rate lambda (c = N_SCANNERS).
 If rho = lambda * E[S] / c >= 1 there is no steady state and no theoretical
 value (the terminating simulation still works, the queue just keeps growing).
 
@@ -15,8 +15,11 @@ Erlang-C formulas (a = lambda * E[S], rho = a / c):
     Wq = P(wait) * E[S] / (c * (1 - rho)),  Lq = lambda * Wq,
     W = Wq + E[S],  L = lambda * W
 
-The simulation starts empty and runs OPEN_TIME minutes, so its mean delays
-are expected to be somewhat below the long-run Erlang-C values (PLAN Section 2).
+The Erlang-C values are LONG-RUN (steady-state) references. Our runs are
+terminating: they start empty and arrivals stop after OPEN_TIME, so they are
+not in steady state. On average the daily mean delay is expected to be
+somewhat below the long-run value (PLAN Section 2), but with few replications
+random variation can put a single estimate on either side.
 """
 
 from __future__ import annotations
@@ -110,9 +113,11 @@ def compare_with_theory(config: Config, n: int | None = None,
     Unstable stations (rho >= 1) are skipped: they have no theoretical value.
 
     Returns one row per (station, metric): theory, sim mean, CI, the relative
-    difference (sim - theory) / theory, and whether the CI contains the
-    theory value. A terminating run that starts empty usually gives values
-    somewhat below the long-run theory (PLAN Section 2).
+    difference (sim - theory) / theory, and theory_in_ci. theory_in_ci is
+    information, NOT a pass/fail test of the model: the CI is for the mean of
+    a one-day terminating run, the theory is a long-run value, so they need
+    not agree even for a correct model. Judge the model by the size of the
+    gap and by how it shrinks as OPEN_TIME grows (run_length_study).
     """
     import pandas as pd
 
