@@ -183,3 +183,13 @@ def test_animate_keeps_backend_and_shows_end(tmp_path):
     from PIL import Image
     with Image.open(tmp_path / "h.gif") as img:
         assert img.n_frames == 4  # t = 0, 4, 8, and the end time 10
+
+
+def test_empty_event_log_with_passengers_is_an_error():
+    run = simpy_run(Config(OPEN_TIME=30), seed=1)
+    run.system_times = [1.0, 2.0]   # passengers served ...
+    run.event_log = []              # ... but LOG_EVENTS was off
+    with pytest.raises(ValueError, match="LOG_EVENTS"):
+        animation.state_at(run, 10.0)
+    with pytest.raises(ValueError, match="LOG_EVENTS"):
+        animation.animate(run, "unused.gif")

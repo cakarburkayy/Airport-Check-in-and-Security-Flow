@@ -46,6 +46,10 @@ class _Replayer:
     """Applies event_log events in time order up to a given time."""
 
     def __init__(self, run: RunResult):
+        if not run.event_log and (run.records or run.system_times):
+            raise ValueError(
+                f"event_log is empty but {max(len(run.records), len(run.system_times))} "
+                f"passengers were served; run the model with LOG_EVENTS = True")
         # sorted() is stable: events at the same time keep their log order,
         # which is the order SimPy executed them in.
         self.events = sorted(run.event_log, key=lambda e: e[0])

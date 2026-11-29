@@ -8,6 +8,7 @@ It follows the same interface as the real model, so the draft notebooks only
 need to switch `sim_fn` / `summarize_fn`:
     demo_run(config, seed) -> RunResult   (records, delays, event_log, sim_end_time)
     demo_summarize(run)    -> dict with a subset of METRIC_KEYS
+    pick_model(...)        -> the real model if it is ready, else the demo (loudly)
 """
 
 from __future__ import annotations
@@ -67,7 +68,9 @@ def demo_run(config: Config, seed: int) -> RunResult:
 
     env.process(arrivals())
     env.run()
-    res.sim_end_time = env.now
+    # Event E = departure of the last passenger. env.now can be later: the
+    # arrival process's last timeout (past OPEN_TIME) may end after it.
+    res.sim_end_time = max((r.departure for r in res.records), default=0.0)
     return res
 
 
@@ -78,3 +81,25 @@ def demo_summarize(run: RunResult) -> dict:
         "avg_delay_security": statistics.mean(run.security_delays),
         "avg_time_in_system": statistics.mean(run.system_times),
     }
+
+
+def pick_model(need_summarize: bool = True):
+    """Returns (sim_fn, summarize_fn, source).
+
+    The real model is used only if model.run_simulation (and, when
+    need_summarize, monitor.summarize) work on a short test run. Otherwise
+    the demo is used and a WARNING says which function is not ready, so a
+    missing piece inside the real model is never hidden silently. Always
+    check the printed source before using the results.
+    """
+    from airport_sim import model, monitor
+
+    try:
+        run = model.run_simulation(Config(OPEN_TIME=30), 1)
+        if need_summarize:
+            monitor.summarize(run)
+        return model.run_simulation, monitor.summarize, "real model"
+    except NotImplementedError as err:
+        print(f"WARNING: using the TEMPORARY demo model, because the real model "
+              f"is not ready: NotImplementedError({err})")
+        return demo_run, demo_summarize, "TEMPORARY demo model"
