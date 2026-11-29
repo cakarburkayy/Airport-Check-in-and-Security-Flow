@@ -158,7 +158,7 @@ def test_animate_writes_gif(tmp_path):
     assert animation.animate(run, str(out), step=2.0, fps=10, max_time=40) == str(out)
     from PIL import Image
     with Image.open(out) as img:
-        assert img.n_frames == 21  # t = 0, 2, ..., 40
+        assert img.n_frames == 21  # t = 0, 2, ..., 38, plus the end time 40
 
 
 def test_animate_long_queue(tmp_path):
@@ -168,3 +168,18 @@ def test_animate_long_queue(tmp_path):
     rep.advance(300)
     assert len(rep.queue_security) > animation.MAX_DOTS
     animation.animate(run, str(tmp_path / "long.gif"), step=50.0, max_time=300)
+
+
+def test_animate_keeps_backend_and_shows_end(tmp_path):
+    import matplotlib
+    import matplotlib.pyplot as plt
+
+    backend = matplotlib.get_backend()
+    n_figs = len(plt.get_fignums())
+    run = hand_run()  # sim_end_time = 10, not a multiple of step = 4
+    animation.animate(run, str(tmp_path / "h.gif"), step=4.0)
+    assert matplotlib.get_backend() == backend
+    assert len(plt.get_fignums()) == n_figs  # no pyplot figure left open
+    from PIL import Image
+    with Image.open(tmp_path / "h.gif") as img:
+        assert img.n_frames == 4  # t = 0, 4, 8, and the end time 10

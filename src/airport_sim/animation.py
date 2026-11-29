@@ -12,7 +12,7 @@ Visual layout (matplotlib):
     passengers in the system.
 
 How it works:
-    1. Frame times: frames = np.arange(0, end, step)
+    1. Frame times: 0, step, 2*step, ... plus the end time itself
     2. State at each frame time: _Replayer applies the events of event_log in
        time order (incrementally between frames, so the log is scanned once).
        Event names: model.EVENT_NAMES.
@@ -128,22 +128,25 @@ def animate(run: RunResult, out_path: str = "results/animation.gif",
     max_time: upper time limit to shorten the GIF (None -> sim_end_time)
     Returns: out_path
     """
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
     import numpy as np
     from matplotlib.animation import FuncAnimation, PillowWriter
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
     from matplotlib.patches import Rectangle
 
     cfg = run.config
     end = run.sim_end_time if max_time is None else min(max_time, run.sim_end_time)
-    frames = np.arange(0.0, end + step / 2, step)
+    frames = np.arange(0.0, end, step)
+    frames = np.append(frames, end)  # always show the state at the end time
 
     # x layout: [checkin queue 0..4] [desks 5] [security queue 6..10] [scanners 11] exit 12
     spacing = 4.0 / MAX_DOTS
     n_rows = max(cfg.N_DESKS, cfg.N_SCANNERS)
-    fig, ax = plt.subplots(figsize=(10, 1.2 + 0.6 * n_rows))
+    # A plain Figure (not pyplot) so the notebook's backend and open figures
+    # are not touched and no extra empty plot is shown inline.
+    fig = Figure(figsize=(10, 1.2 + 0.6 * n_rows))
+    FigureCanvasAgg(fig)
+    ax = fig.add_subplot()
     ax.set_xlim(-0.5, 13)
     ax.set_ylim(-1.5, n_rows + 1.2)
     ax.axis("off")
@@ -201,7 +204,6 @@ def animate(run: RunResult, out_path: str = "results/animation.gif",
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
     anim.save(out_path, writer=PillowWriter(fps=fps))
-    plt.close(fig)
     return out_path
 
 
