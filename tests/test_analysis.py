@@ -91,6 +91,13 @@ def test_ci_needs_two_points():
         analysis.confidence_interval([1.0])
 
 
+def test_nan_is_rejected():
+    with pytest.raises(ValueError, match="NaN"):
+        analysis.confidence_interval([1.0, float("nan"), 2.0])
+    with pytest.raises(ValueError, match="NaN"):
+        analysis.required_replications([1.0, float("nan"), 2.0], beta=1.0)
+
+
 def test_ci_coverage_with_fake_data():
     # ~95% of 95% CIs built from n = 10 fake replications should cover the true mean
     rng = np.random.default_rng(0)
@@ -140,10 +147,29 @@ def test_required_replications_is_minimal():
     assert hw(n_star) <= beta < hw(n_star - 1)
 
 
-def test_required_replications_max_n():
-    data = _data_with_variance(10, 1e6)
-    with pytest.warns(RuntimeWarning):
-        assert analysis.required_replications(data, beta=1.0, max_n=50) == 50
+def test_required_replications_max_n_not_reported_as_n_star():
+    # S^2 = 100, beta = 1 -> real n* ~ 100 * 1.96^2 ~ 385 > max_n = 50
+    data = _data_with_variance(10, 100.0)
+    with pytest.raises(analysis.BetaNotReachedError) as exc:
+        analysis.required_replications(data, beta=1.0, max_n=50)
+    err = exc.value
+    assert err.max_n == 50 and err.s2 == pytest.approx(100.0)
+    real = analysis.required_replications(data, beta=1.0, max_n=1000)
+    assert 380 <= real <= 400
+    assert real <= err.n_estimate <= 1.1 * real  # upper bound, and not far off
+
+
+def test_required_replications_n0_above_max_n():
+    # n0 = 20 > max_n = 15 and beta already met -> n0, not an error
+    data = _data_with_variance(20, 0.25)
+    assert analysis.required_replications(data, beta=1.0, max_n=15) == 20
+
+
+def test_zero_variance():
+    data = [3.5] * 10
+    ci = analysis.confidence_interval(data)
+    assert ci == (3.5, 0.0, 3.5, 3.5)
+    assert analysis.required_replications(data, beta=1.0) == 10
 
 
 def test_required_replications_bad_input():
@@ -261,3 +287,29 @@ def test_run_experiments_uses_config_settings():
     assert row["n_star_metric"].iloc[0] == expected
     assert row["half_width_n0"].iloc[0] == pytest.approx(
         analysis.confidence_interval(first["avg_delay_checkin"], 0.90).half_width)
+
+
+def test_run_experiments_beta_not_reached():
+    # sd 10 for every metric, beta = 1 -> n* ~ 385 > max_n = 30
+    def noisy(run):
+        rng = random.Random(run.seed)
+        return {k: rng.gauss(TRUE_MEAN, 10.0) for k in METRIC_KEYS}
+
+    sim = FakeSim()
+    res = analysis.run_experiments(EXPERIMENTS[:1], max_n=30, sim_fn=sim,
+                                   summarize_fn=noisy)
+    s = res.summary
+    assert (~s["n_star_reached"]).all()
+    assert s["n_star_metric"].isna().all() and s["n_star"].isna().all()
+    assert (s["n_runs"] == 30).all() and len(res.replications) == 30
+    assert (s["n_star_estimate"] > 30).all()
+    assert (~s["beta_met"]).all()
+
+
+def test_run_experiments_summary_columns_when_reached():
+    res = analysis.run_experiments(EXPERIMENTS[:1], sim_fn=FakeSim(),
+                                   summarize_fn=fake_summarize_by_config)
+    s = res.summary
+    assert s["n_star_reached"].all()
+    assert (s["n_runs"] == s["n_star"]).all()
+    assert (s["n_star_estimate"] == s["n_star_metric"]).all()
