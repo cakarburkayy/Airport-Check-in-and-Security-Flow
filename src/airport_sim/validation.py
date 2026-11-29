@@ -87,3 +87,89 @@ def run_length_study(base: Config, open_times: Sequence[float], n: int | None = 
         rows.append({"OPEN_TIME": open_time, "n": n,
                      **{m: sum(s[m] for s in stats) / n for m in metrics}})
     return pd.DataFrame(rows)
+
+
+# Simulation metric -> Erlang-C value it estimates, per station
+_THEORY_FOR = {
+    "checkin": {"avg_delay_checkin": "Wq", "avg_num_queue_checkin": "Lq",
+                "util_checkin": "rho"},
+    "security": {"avg_delay_security": "Wq", "avg_num_queue_security": "Lq",
+                 "util_security": "rho"},
+}
+
+
+def compare_with_theory(config: Config, n: int | None = None,
+                        sim_fn: Callable | None = None,
+                        summarize_fn: Callable | None = None,
+                        confidence: float | None = None) -> "pd.DataFrame":
+    """Simulation CIs next to the Erlang-C values for the stable stations.
+
+    Runs n replications of `config` (seed = RANDOM_SEED + r) and, for each
+    stable station, compares the mean delay (and, when summarize returns
+    them, the time-average queue length and utilization) with Wq, Lq, rho.
+    Unstable stations (rho >= 1) are skipped: they have no theoretical value.
+
+    Returns one row per (station, metric): theory, sim mean, CI, the relative
+    difference (sim - theory) / theory, and whether the CI contains the
+    theory value. A terminating run that starts empty usually gives values
+    somewhat below the long-run theory (PLAN Section 2).
+    """
+    import pandas as pd
+
+    from .analysis import confidence_interval
+
+    if sim_fn is None:
+        from .model import run_simulation as sim_fn
+    if summarize_fn is None:
+        from .monitor import summarize as summarize_fn
+    n = config.NUM_REPLICATIONS if n is None else n
+    confidence = config.CONFIDENCE_LEVEL if confidence is None else confidence
+
+    stats = [summarize_fn(sim_fn(config, config.RANDOM_SEED + r)) for r in range(n)]
+    theory = theory_table(config)
+    rows = []
+    for station, mapping in _THEORY_FOR.items():
+        if not theory.loc[station, "stable"]:
+            continue
+        for metric, key in mapping.items():
+            if metric not in stats[0]:
+                continue
+            ci = confidence_interval([s[metric] for s in stats], confidence)
+            value = float(theory.loc[station, key])
+            rows.append({
+                "station": station, "servers": int(theory.loc[station, "servers"]),
+                "metric": metric, "theory": value, "n": n,
+                "sim_mean": ci.mean, "half_width": ci.half_width,
+                "lower": ci.lower, "upper": ci.upper,
+                "rel_diff": (ci.mean - value) / value,
+                "theory_in_ci": ci.lower <= value <= ci.upper,
+            })
+    return pd.DataFrame(rows)
+
+
+def plot_run_length(df: "pd.DataFrame", metrics: Sequence[str] = ("avg_delay_checkin",
+                                                                  "avg_delay_security"),
+                    theory: dict | None = None, out_path: str | None = None, ax=None):
+    """Mean delay vs. OPEN_TIME from run_length_study (one line per metric).
+
+    theory: optional {metric: Erlang-C value} drawn as dashed horizontal lines
+    (only for stable stations; an unstable station has no limit and its line
+    keeps rising). Saves to out_path if given; returns the Axes.
+    """
+    import matplotlib.pyplot as plt
+
+    if ax is None:
+        _, ax = plt.subplots(figsize=(7, 4))
+    for m in metrics:
+        line, = ax.plot(df["OPEN_TIME"], df[m], "o-", label=m)
+        if theory and m in theory and math.isfinite(theory[m]):
+            ax.axhline(theory[m], ls="--", color=line.get_color(),
+                       label=f"{m} (Erlang-C)")
+    ax.set_xlabel("Admission period OPEN_TIME (min)")
+    ax.set_ylabel("Mean delay in queue (min)")
+    ax.set_title(f"Mean delay vs. run length (n = {int(df['n'].iloc[0])} replications)")
+    ax.legend()
+    ax.grid(alpha=0.3)
+    if out_path:
+        ax.figure.savefig(out_path, dpi=150, bbox_inches="tight")
+    return ax

@@ -71,3 +71,49 @@ def test_run_length_study_with_fake_model():
                      (1440, 42), (1440, 43), (1440, 44), (1440, 45)]
     assert df["avg_delay_security"].tolist() == pytest.approx([4.8 + 0.5, 14.4 + 0.5])
     assert (df["n"] == 4).all()
+
+
+def _fake(delays):
+    """Fake model: summarize returns the delays given per seed offset."""
+    def sim(cfg, seed):
+        return RunResult(config=cfg, seed=seed)
+
+    def summ(run):
+        d = delays[run.seed - run.config.RANDOM_SEED]
+        return {"avg_delay_checkin": d[0], "avg_delay_security": d[1]}
+    return sim, summ
+
+
+def test_compare_with_theory_stable_config():
+    cfg = Config(N_DESKS=3, N_SCANNERS=4, NUM_REPLICATIONS=4)
+    sim, summ = _fake([(9.0, 4.5), (10.0, 5.0), (9.5, 4.8), (10.5, 5.2)])
+    df = validation.compare_with_theory(cfg, sim_fn=sim, summarize_fn=summ)
+    assert list(df["station"]) == ["checkin", "security"]
+    row = df.set_index("metric").loc["avg_delay_checkin"]
+    assert row["theory"] == pytest.approx(9.6, abs=0.05)
+    assert row["sim_mean"] == pytest.approx(9.75)
+    assert row["theory_in_ci"]
+    assert row["rel_diff"] == pytest.approx((9.75 - row["theory"]) / row["theory"])
+
+
+def test_compare_with_theory_skips_unstable():
+    cfg = Config(NUM_REPLICATIONS=3)  # 3 scanners: security unstable
+    sim, summ = _fake([(1.0, 90.0), (1.2, 95.0), (0.9, 88.0)])
+    df = validation.compare_with_theory(cfg, sim_fn=sim, summarize_fn=summ)
+    assert list(df["station"]) == ["checkin"]
+    assert list(df["metric"]) == ["avg_delay_checkin"]  # other keys absent -> skipped
+
+
+def test_plot_run_length(tmp_path):
+    import matplotlib
+    matplotlib.use("Agg")
+    import pandas as pd
+
+    df = pd.DataFrame({"OPEN_TIME": [480, 1440], "n": [5, 5],
+                       "avg_delay_checkin": [7.7, 8.5], "avg_delay_security": [33, 91]})
+    out = tmp_path / "rl.png"
+    ax = validation.plot_run_length(df, theory={"avg_delay_checkin": 9.6,
+                                                "avg_delay_security": math.inf},
+                                    out_path=str(out))
+    assert out.exists()
+    assert len(ax.lines) == 3  # two data lines + one finite theory line
