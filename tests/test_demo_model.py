@@ -27,7 +27,11 @@ def _ready_sim(cfg, seed):
 
 
 def _ready_summarize(run):
-    return {"avg_delay_checkin": 0.0}
+    return {"avg_delay_checkin": 0.0, "avg_delay_security": 0.0}
+
+
+def _partial_summarize(run):
+    return {"avg_delay_checkin": 0.0}  # security delay not implemented yet
 
 
 def _not_ready(*args):
@@ -71,6 +75,26 @@ def test_demo_when_model_missing(monkeypatch, capsys):
     sim_fn, _, source = _demo_model.pick_model(need_summarize=False)
     assert sim_fn is _demo_model.demo_run and source == "TEMPORARY demo model"
     assert "AirportSystem.__init__ - Lane A" in capsys.readouterr().out
+
+
+def test_demo_when_summarize_lacks_required_metrics(monkeypatch, capsys):
+    monkeypatch.setattr(model, "run_simulation", _ready_sim)
+    monkeypatch.setattr(monitor, "summarize", _partial_summarize)
+    sim_fn, summarize_fn, source = _demo_model.pick_model(need_summarize=True)
+    assert sim_fn is _demo_model.demo_run and source == "TEMPORARY demo model"
+    out = capsys.readouterr().out
+    assert "WARNING" in out and "avg_delay_security" in out
+
+
+def test_partial_summarize_is_fine_when_not_needed(monkeypatch):
+    monkeypatch.setattr(model, "run_simulation", _ready_sim)
+    monkeypatch.setattr(monitor, "summarize", _partial_summarize)
+    assert _demo_model.pick_model(need_summarize=False)[2] == "real model"
+
+
+def test_demo_summarize_has_required_metrics():
+    run = _demo_model.demo_run(Config(OPEN_TIME=60), seed=2)
+    assert set(_demo_model.REQUIRED_METRICS) <= set(_demo_model.demo_summarize(run))
 
 
 def test_other_errors_are_not_hidden(monkeypatch):
