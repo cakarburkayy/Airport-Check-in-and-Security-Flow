@@ -1,45 +1,22 @@
-"""Animation (BONUS, 10%).
-
-Owner: Lane C
-
-Replays the RunResult.event_log [(time, pid, event_name), ...] afterwards.
-The model is not re-run.
-
-Visual layout (matplotlib):
-    [Check-in queue: row of dots] -> [N_DESKS boxes] ->
-    [Security queue: row of dots] -> [N_SCANNERS boxes] -> exit
-    Clock in the top corner: "t = 123.0 min", plus the number of
-    passengers in the system.
-
-How it works:
-    1. Frame times: 0, step, 2*step, ... plus the end time itself
-    2. State at each frame time: _Replayer applies the events of event_log in
-       time order (incrementally between frames, so the log is scanned once).
-       Event names: model.EVENT_NAMES.
-    3. update(frame) with matplotlib.animation.FuncAnimation: moves the dots
-       and colors the boxes (busy/idle).
-    4. anim.save(out_path, writer=PillowWriter(fps=...)) -> GIF
-       (Display in the notebook: IPython.display.Image(out_path))
-
-Each desk / scanner is a fixed "slot": a passenger keeps the same box from
-start to end of service, and takes the lowest free slot.
-
-Optional: a live version with pygame (animate_pygame) that uses the same
-state computation (state_at).
-"""
+"""Replay the passenger event log in a two-dimensional GIF."""
 
 from __future__ import annotations
 
-import os
+import math
+from collections import Counter, deque
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from .model import (EV_ARRIVAL, EV_DEPARTURE, EV_END_CHECKIN,
+from .model import (EVENT_NAMES, EV_ARRIVAL, EV_DEPARTURE, EV_END_CHECKIN,
                     EV_START_CHECKIN, EV_START_SECURITY, RunResult)
 
-# --- drawing settings (visual only, not model parameters) ---
-MAX_DOTS = 40              # queue dots drawn per queue; the rest shown as "+k"
-COLOR_BUSY = "tab:red"
-COLOR_IDLE = "tab:green"
-COLOR_PASSENGER = "tab:blue"
+MAX_DOTS = 40
+_BACKGROUND = "#f0f4f8"
+_INK = "#172b40"
+_MUTED = "#4b6278"
+_BORDER = "#ccd8e4"
+_TEAL = "#08756a"
+_AMBER = "#93561c"
 
 
 class _Replayer:
@@ -47,17 +24,16 @@ class _Replayer:
 
     def __init__(self, run: RunResult):
         if not run.event_log and (run.records or run.system_times):
-            raise ValueError(
-                f"event_log is empty but {max(len(run.records), len(run.system_times))} "
-                f"passengers were served; run the model with LOG_EVENTS = True")
+            raise ValueError("missing passenger events; run the model with LOG_EVENTS = True")
         # sorted() is stable: events at the same time keep their log order,
         # which is the order SimPy executed them in.
         self.events = sorted(run.event_log, key=lambda e: e[0])
         self.pos = 0
-        self.queue_checkin: list[int] = []
-        self.queue_security: list[int] = []
+        self.queue_checkin: deque[int] = deque()
+        self.queue_security: deque[int] = deque()
         self.desks: list[int | None] = [None] * run.config.N_DESKS
         self.scanners: list[int | None] = [None] * run.config.N_SCANNERS
+        self.arrived = 0
         self.departed = 0
 
     @staticmethod
@@ -72,27 +48,37 @@ class _Replayer:
     def _free_slot(slots: list[int | None], pid: int) -> None:
         slots[slots.index(pid)] = None
 
-    def advance(self, t: float) -> None:
-        """Applies every event with time <= t that is not applied yet."""
+    @staticmethod
+    def _leave_queue(queue: deque[int], pid: int) -> None:
+        if not queue or queue[0] != pid:
+            raise ValueError(f"passenger {pid} is not at the head of the FIFO queue")
+        queue.popleft()
+
+    def advance(self, t: float) -> Counter[str]:
+        """Apply new events through t and return the counts for this interval."""
+        changes: Counter[str] = Counter()
         while self.pos < len(self.events) and self.events[self.pos][0] <= t:
             _, pid, name = self.events[self.pos]
             self.pos += 1
             if name == EV_ARRIVAL:
                 self.queue_checkin.append(pid)
+                self.arrived += 1
             elif name == EV_START_CHECKIN:
-                self.queue_checkin.remove(pid)
+                self._leave_queue(self.queue_checkin, pid)
                 self._take_slot(self.desks, pid, "desk")
             elif name == EV_END_CHECKIN:
                 self._free_slot(self.desks, pid)
                 self.queue_security.append(pid)
             elif name == EV_START_SECURITY:
-                self.queue_security.remove(pid)
+                self._leave_queue(self.queue_security, pid)
                 self._take_slot(self.scanners, pid, "scanner")
             elif name == EV_DEPARTURE:
                 self._free_slot(self.scanners, pid)
                 self.departed += 1
             else:
                 raise ValueError(f"unknown event name {name!r}")
+            changes[name] += 1
+        return changes
 
     def state(self) -> dict:
         return {
@@ -118,99 +104,194 @@ def state_at(run: RunResult, t: float) -> dict:
     return rep.state()
 
 
-def _queue_xy(n: int, x_right: float, y: float, spacing: float):
-    """Positions of the first min(n, MAX_DOTS) queue dots, head of queue on the right."""
-    k = min(n, MAX_DOTS)
-    return [x_right - i * spacing for i in range(k)], [y] * k
+def _box(ax, x, y, width, height, *, color="white", border=_BORDER, radius=12):
+    from matplotlib.patches import FancyBboxPatch
+
+    patch = FancyBboxPatch(
+        (x, y), width, height, boxstyle=f"round,pad=0,rounding_size={radius}",
+        facecolor=color, edgecolor=border, linewidth=0.8,
+    )
+    ax.add_patch(patch)
+    return patch
+
+
+def _total_panel(ax, x, top, label):
+    count = ax.text(x, top - 99, "", fontsize=31, weight="bold", color=_INK)
+    ax.text(x, top - 127, label, fontsize=9, color=_MUTED)
+    return count
+
+
+def _queue_panel(ax, x, top):
+    count = ax.text(x + 15, top - 81, "", fontsize=22, weight="bold", color=_INK)
+    dots, = ax.plot([], [], "o", color=_TEAL, markersize=4.3)
+    head, = ax.plot([], [], "o", color=_TEAL, markeredgecolor=_INK, markersize=5.7)
+    overflow = ax.text(x + 15, top - 217, "", fontsize=9, color=_MUTED)
+    # Fill each row from the right, so the head is closest to the station.
+    positions = [
+        (x + 152 - 17 * (i % 8), top - 106 - 19 * (i // 8))
+        for i in range(MAX_DOTS)
+    ]
+
+    def draw(length):
+        count.set_text(f"{length:,}")
+        shown = positions[:length]
+        x_coords, y_coords = zip(*shown) if shown else ((), ())
+        dots.set_data(x_coords, y_coords)
+        head.set_data(x_coords[:1], y_coords[:1])
+        extra = length - len(shown)
+        overflow.set_text(f"+{extra:,} more waiting" if extra else "FIFO queue")
+
+    return draw
+
+
+def _resource_panel(ax, x, top, capacity, prefix):
+    count = ax.text(x + 15, top - 74, "", fontsize=18, weight="bold", color=_INK)
+    slots = []
+    for index in range(capacity):
+        left = x + 15 + 75 * (index % 2)
+        bottom = top - 134 - 41 * (index // 2)
+        tile = _box(ax, left, bottom, 70, 35, radius=5)
+        label = ax.text(left + 5, bottom + 22, f"{prefix}{index + 1}",
+                        color=_MUTED, fontsize=7, weight="bold")
+        passenger = ax.text(left + 5, bottom + 8, "", color=_INK, fontsize=8)
+        slots.append((tile, label, passenger))
+
+    def draw(occupants):
+        busy = 0
+        for (tile, label, passenger), pid in zip(slots, occupants):
+            active = pid is not None
+            busy += active
+            tile.set_facecolor(_TEAL if active else _BACKGROUND)
+            label.set_color("#e2fffa" if active else _MUTED)
+            passenger.set_color("white" if active else _INK)
+            passenger.set_text(f"P{pid}" if active else "Idle")
+        count.set_text(f"{busy}/{capacity} busy")
+
+    return draw
+
+
+def _replay_figure(run: RunResult):
+    """Build the Matplotlib artists once and return the timed frame renderer."""
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+    from matplotlib.patches import FancyArrowPatch
+
+    rep = _Replayer(run)
+    cfg = run.config
+    resource_rows = (max(cfg.N_DESKS, cfg.N_SCANNERS) + 1) // 2
+    extra_height = max(0, resource_rows - 3) * 41
+    top = 325 + extra_height
+    height = 425 + extra_height
+    fig = Figure(figsize=(10.8, height * 0.009), dpi=100, facecolor=_BACKGROUND)
+    FigureCanvasAgg(fig)
+    ax = fig.add_axes((0, 0, 1, 1), xlim=(0, 1200), ylim=(0, height))
+    ax.axis("off")
+
+    ax.text(30, top + 56, "Airport passenger flow", fontsize=23, weight="bold", color=_INK)
+    ax.text(30, top + 25, f"{cfg.N_DESKS} desks  /  {cfg.N_SCANNERS} scanners  /  seed {run.seed}",
+            fontsize=10, color=_MUTED)
+    ax.text(1170, top + 67, "SIMULATION TIME", ha="right", fontsize=8,
+            color=_MUTED, weight="bold")
+    clock = ax.text(1170, top + 27, "", ha="right", fontsize=24, color=_INK, weight="bold")
+    terminal = ax.text(600, top + 36, "", ha="center", fontsize=11, color=_INK, weight="bold")
+    locations = [
+        (30, 160, "Arrivals"), (214, 175, "Check-in queue"), (413, 175, "Check-in desks"),
+        (612, 175, "Security queue"), (811, 175, "Security scanners"), (1010, 160, "Departures"),
+    ]
+    for left, width, title in locations:
+        _box(ax, left, 85, width, top - 85)
+        ax.text(left + 15, top - 35, title, color=_INK, fontsize=10, weight="bold")
+
+    arrived = _total_panel(ax, 45, top, "admitted")
+    departed = _total_panel(ax, 1025, top, "departed")
+    gate = ax.text(45, top - 162, "", fontsize=9, color=_TEAL, weight="bold")
+    checkin_queue = _queue_panel(ax, 214, top)
+    desk_bank = _resource_panel(ax, 413, top, cfg.N_DESKS, "D")
+    security_queue = _queue_panel(ax, 612, top)
+    scanner_bank = _resource_panel(ax, 811, top, cfg.N_SCANNERS, "S")
+
+    connectors = []
+    arrow_y = top - 125
+    for (left, width, _), (right, _, _) in zip(locations, locations[1:]):
+        arrow_start = left + width + 2
+        arrow_end = right - 2
+        arrow = FancyArrowPatch(
+            (arrow_start, arrow_y), (arrow_end, arrow_y), arrowstyle="-|>",
+            mutation_scale=11, linewidth=1.3, shrinkA=0, shrinkB=0,
+        )
+        ax.add_patch(arrow)
+        count = ax.text((arrow_start + arrow_end) / 2, arrow_y + 14, "",
+                        ha="center", fontsize=7, weight="bold", color=_TEAL)
+        connectors.append((arrow, count))
+    legend = "Dots show waiting passengers  •  Teal slots show passengers in service"
+    ax.text(30, 52, legend, fontsize=9, color=_MUTED)
+    ax.text(1170, 52, "Arrows show transfers since the previous frame",
+            ha="right", fontsize=9, color=_MUTED)
+
+    def render(t):
+        changes = rep.advance(t)
+        for event, (arrow, count) in zip(EVENT_NAMES, connectors):
+            transfers = changes[event]
+            arrow.set_color(_TEAL if transfers else "#91a4b7")
+            count.set_text(f"+{transfers}" if transfers else "")
+
+        arrived.set_text(f"{rep.arrived:,}")
+        departed.set_text(f"{rep.departed:,}")
+        checkin_queue(len(rep.queue_checkin))
+        security_queue(len(rep.queue_security))
+        desk_bank(rep.desks)
+        scanner_bank(rep.scanners)
+        in_system = rep.arrived - rep.departed
+        clock.set_text(f"{t:,.2f} min")
+        terminal.set_text(f"{in_system:,} in terminal")
+        if t < cfg.OPEN_TIME:
+            label, color = "Admissions open", _TEAL
+        elif in_system:
+            label, color = "Closed · draining", _AMBER
+        else:
+            label, color = "Terminal empty", _MUTED
+        gate.set_text(label)
+        gate.set_color(color)
+
+    return fig, render
 
 
 def animate(run: RunResult, out_path: str = "results/animation.gif",
             step: float = 1.0, fps: int = 15, max_time: float | None = None):
-    """Replays event_log with FuncAnimation and saves it as a GIF.
+    """Save a GIF of event_log, changing frames every step simulation minutes.
 
-    step: simulated time between frames (min)
-    max_time: upper time limit to shorten the GIF (None -> sim_end_time)
-    Returns: out_path
+    fps controls playback speed. max_time optionally clips the replay. The
+    exact end time is always drawn. A full replay holds its last frame for
+    about one second. Returns out_path.
     """
     import numpy as np
-    from matplotlib.animation import FuncAnimation, PillowWriter
-    from matplotlib.backends.backend_agg import FigureCanvasAgg
-    from matplotlib.figure import Figure
-    from matplotlib.patches import Rectangle
+    from matplotlib import rc_context
+    from matplotlib.animation import PillowWriter
 
-    cfg = run.config
+    for name, value in (("step", step), ("fps", fps)):
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError(f"{name} must be finite and positive")
+    for name, value in (("sim_end_time", run.sim_end_time), ("max_time", max_time)):
+        if value is not None and (not math.isfinite(value) or value < 0):
+            raise ValueError(f"{name} must be finite and non-negative")
+    target = Path(out_path)
+    if target.suffix.lower() != ".gif":
+        raise ValueError("out_path must have a .gif extension")
     end = run.sim_end_time if max_time is None else min(max_time, run.sim_end_time)
-    frames = np.arange(0.0, end, step)
-    frames = np.append(frames, end)  # always show the state at the end time
-
-    # x layout: [checkin queue 0..4] [desks 5] [security queue 6..10] [scanners 11] exit 12
-    spacing = 4.0 / MAX_DOTS
-    n_rows = max(cfg.N_DESKS, cfg.N_SCANNERS)
-    # A plain Figure (not pyplot) so the notebook's backend and open figures
-    # are not touched and no extra empty plot is shown inline.
-    fig = Figure(figsize=(10, 1.2 + 0.6 * n_rows))
-    FigureCanvasAgg(fig)
-    ax = fig.add_subplot()
-    ax.set_xlim(-0.5, 13)
-    ax.set_ylim(-1.5, n_rows + 1.2)
-    ax.axis("off")
-
-    def boxes(x, count, label):
-        rects = []
-        for i in range(count):
-            y = (n_rows - count) / 2 + i
-            r = Rectangle((x - 0.35, y - 0.35), 0.7, 0.7, color=COLOR_IDLE)
-            ax.add_patch(r)
-            rects.append(r)
-        ax.text(x, -1.0, label, ha="center", fontsize=9)
-        return rects
-
-    desk_boxes = boxes(5.0, cfg.N_DESKS, f"Check-in desks ({cfg.N_DESKS})")
-    scanner_boxes = boxes(11.0, cfg.N_SCANNERS, f"Security scanners ({cfg.N_SCANNERS})")
-    q_y = (n_rows - 1) / 2
-    ax.text(2.2, -1.0, "Check-in queue", ha="center", fontsize=9)
-    ax.text(8.2, -1.0, "Security queue", ha="center", fontsize=9)
-    ax.text(12.6, q_y, "exit", ha="center", va="center", fontsize=9)
-    ax.text(12.9, -1.4, "red = busy, green = idle, dot = waiting passenger",
-            ha="right", fontsize=8, color="gray")
-
-    qc_dots, = ax.plot([], [], "o", color=COLOR_PASSENGER, ms=5)
-    qs_dots, = ax.plot([], [], "o", color=COLOR_PASSENGER, ms=5)
-    qc_more = ax.text(0.0, q_y + 0.45, "", fontsize=8)
-    qs_more = ax.text(6.0, q_y + 0.45, "", fontsize=8)
-    clock = ax.text(-0.4, n_rows + 0.8, "", fontsize=11, family="monospace")
-    counts = ax.text(5.0, n_rows + 0.8, "", fontsize=9)
-
-    rep = _Replayer(run)
-
-    def update(t):
-        rep.advance(t)
-        qc_dots.set_data(*_queue_xy(len(rep.queue_checkin), 4.4, q_y, spacing))
-        qs_dots.set_data(*_queue_xy(len(rep.queue_security), 10.4, q_y, spacing))
-        extra_c = len(rep.queue_checkin) - MAX_DOTS
-        extra_s = len(rep.queue_security) - MAX_DOTS
-        qc_more.set_text(f"+{extra_c}" if extra_c > 0 else "")
-        qs_more.set_text(f"+{extra_s}" if extra_s > 0 else "")
-        for r, pid in zip(desk_boxes, rep.desks):
-            r.set_color(COLOR_IDLE if pid is None else COLOR_BUSY)
-        for r, pid in zip(scanner_boxes, rep.scanners):
-            r.set_color(COLOR_IDLE if pid is None else COLOR_BUSY)
-        in_system = (len(rep.queue_checkin) + len(rep.queue_security)
-                     + sum(p is not None for p in rep.desks + rep.scanners))
-        gate = "open" if t <= cfg.OPEN_TIME else "closed"
-        clock.set_text(f"t = {t:7.1f} min  (arrivals {gate})")
-        counts.set_text(f"Qc = {len(rep.queue_checkin)}   Qs = {len(rep.queue_security)}"
-                        f"   in system = {in_system}   departed = {rep.departed}")
-        return []
-
-    anim = FuncAnimation(fig, update, frames=frames, blit=False)
-    out_dir = os.path.dirname(out_path)
-    if out_dir:
-        os.makedirs(out_dir, exist_ok=True)
-    anim.save(out_path, writer=PillowWriter(fps=fps))
+    frame_times = np.arange(0.0, end, step)
+    frame_times = np.append(frame_times[frame_times < end], end)
+    fig, render = _replay_figure(run)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=target.parent) as stage, rc_context({"savefig.bbox": None}):
+        draft = Path(stage) / target.name
+        writer = PillowWriter(fps=fps)
+        writer.setup(fig, draft, dpi=fig.dpi)
+        for t in frame_times:
+            render(t)
+            writer.grab_frame()
+        if end == run.sim_end_time:
+            for _ in range(round(fps) - 1):
+                writer.grab_frame()
+        writer.finish()
+        draft.replace(target)
     return out_path
-
-
-def animate_pygame(run: RunResult, speed: float = 10.0):
-    """Optional: live playback with pygame (pygame is commented out in requirements)."""
-    raise NotImplementedError("animate_pygame - Lane C (optional)")

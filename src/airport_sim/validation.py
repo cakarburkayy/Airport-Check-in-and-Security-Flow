@@ -31,6 +31,46 @@ from .config import Config
 
 if TYPE_CHECKING:
     import pandas as pd
+    from .model import RunResult
+
+
+def little_law_table(run: "RunResult") -> "pd.DataFrame":
+    """Compare exact occupancy areas with passenger totals for a drained run."""
+    import pandas as pd
+
+    from .monitor import summarize
+
+    if run.sim_end_time < run.config.OPEN_TIME or any(
+        record.departure is None for record in run.records
+    ):
+        raise ValueError("Little's Law requires a full admission period and complete drainage")
+
+    metrics = summarize(run)
+    duration = run.sim_end_time
+    throughput = len(run.records) / duration if duration else 0.0
+    rows = []
+    for scope, count_key, delay_key, record_field in (
+        ("Check-in queue", "avg_num_queue_checkin", "avg_delay_checkin", "checkin_delay"),
+        ("Security queue", "avg_num_queue_security", "avg_delay_security", "security_delay"),
+        ("System", "avg_num_in_system", "avg_time_in_system", "time_in_system"),
+    ):
+        observed = metrics[count_key]
+        area = observed * duration
+        passenger_total = math.fsum(getattr(record, record_field) for record in run.records)
+        little_count = throughput * metrics[delay_key]
+        rows.append({
+            "scope": scope,
+            "throughput_per_min": throughput,
+            "occupancy_area": area,
+            "passenger_time_total": passenger_total,
+            "mean_occupancy": observed,
+            "throughput_times_mean_delay": little_count,
+            "consistent": (
+                math.isclose(area, passenger_total, rel_tol=1e-10, abs_tol=1e-9)
+                and math.isclose(observed, little_count, rel_tol=1e-10, abs_tol=1e-9)
+            ),
+        })
+    return pd.DataFrame(rows).set_index("scope")
 
 
 def erlang_c(arrival_rate: float, mean_service: float, c: int) -> dict:
@@ -110,7 +150,8 @@ def compare_with_theory(config: Config, n: int | None = None,
     Runs n replications of `config` (seed = RANDOM_SEED + r) and, for each
     stable station, compares the mean delay (and, when summarize returns
     them, the time-average queue length and utilization) with Wq, Lq, rho.
-    Unstable stations (rho >= 1) are skipped: they have no theoretical value.
+    Unstable stations are skipped. The downstream reference also requires a
+    stable upstream station for Burke's theorem to apply.
 
     Returns one row per (station, metric): theory, sim mean, CI, the relative
     difference (sim - theory) / theory, and theory_in_ci. theory_in_ci is
@@ -134,7 +175,9 @@ def compare_with_theory(config: Config, n: int | None = None,
     theory = theory_table(config)
     rows = []
     for station, mapping in _THEORY_FOR.items():
-        if not theory.loc[station, "stable"]:
+        if not theory.loc[station, "stable"] or (
+            station == "security" and not theory.loc["checkin", "stable"]
+        ):
             continue
         for metric, key in mapping.items():
             if metric not in stats[0]:
@@ -146,7 +189,7 @@ def compare_with_theory(config: Config, n: int | None = None,
                 "metric": metric, "theory": value, "n": n,
                 "sim_mean": ci.mean, "half_width": ci.half_width,
                 "lower": ci.lower, "upper": ci.upper,
-                "rel_diff": (ci.mean - value) / value,
+                "rel_diff": (ci.mean - value) / value if value else math.nan,
                 "theory_in_ci": ci.lower <= value <= ci.upper,
             })
     return pd.DataFrame(rows)
@@ -165,12 +208,14 @@ def plot_run_length(df: "pd.DataFrame", metrics: Sequence[str] = ("avg_delay_che
 
     if ax is None:
         _, ax = plt.subplots(figsize=(7, 4))
+    labels = {"avg_delay_checkin": "Check-in", "avg_delay_security": "Security"}
     for m in metrics:
-        line, = ax.plot(df["OPEN_TIME"], df[m], "o-", label=m)
+        label = labels.get(m, m)
+        line, = ax.plot(df["OPEN_TIME"], df[m], "o-", label=label)
         if theory and m in theory and math.isfinite(theory[m]):
             ax.axhline(theory[m], ls="--", color=line.get_color(),
-                       label=f"{m} (Erlang-C)")
-    ax.set_xlabel("Admission period OPEN_TIME (min)")
+                       label=f"{label} (Erlang-C)")
+    ax.set_xlabel("Admission period (min)")
     ax.set_ylabel("Mean delay in queue (min)")
     ax.set_title(f"Mean delay vs. run length (n = {int(df['n'].iloc[0])} replications)")
     ax.legend()

@@ -1,7 +1,10 @@
 # Event Graph – Tandem queue: Check-in → Security
 
-The finished graph will be saved in this folder as `event_graph.png` (notebook Section 3 displays this file).
-Owner: Lane C (drawing), Lane A (consistency check against the model).
+Notebook Section 3 displays [the Event Graph](event_graph.png). Its [Graphviz source](event_graph.dot) reuses the team drawing from `origin/lane-c/design`. Run the following from the repository root to regenerate the PNG.
+
+```powershell
+dot -Tpng -Gdpi=170 docs/event_graph/event_graph.dot -o docs/event_graph/event_graph.png
+```
 
 ## State variables
 
@@ -12,6 +15,8 @@ Owner: Lane C (drawing), Lane A (consistency check against the model).
 | `Qs` | Number of passengers in the security queue | 0 |
 | `Ss` | Number of idle security scanners | `N_SCANNERS` (3) |
 
+The busy counts are `Bc = N_DESKS - Sc` and `Bs = N_SCANNERS - Ss`. The terminal accepts passengers before the admission horizon `H = OPEN_TIME`.
+
 ## Delays
 
 - `tA` ~ Exponential(mean 1.5 min) – interarrival time
@@ -20,21 +25,23 @@ Owner: Lane C (drawing), Lane A (consistency check against the model).
 
 ## Events and state changes
 
-| Event | State change |
-|---|---|
-| `Run` | `Qc=0, Sc=N_DESKS, Qs=0, Ss=N_SCANNERS` |
-| `Arrival` | `Qc = Qc + 1` |
-| `StartCheckin` | `Qc = Qc - 1, Sc = Sc - 1` |
-| `EndCheckin` | `Sc = Sc + 1, Qs = Qs + 1` |
-| `StartSecurity` | `Qs = Qs - 1, Ss = Ss - 1` |
-| `EndSecurity` (= `Departure`) | `Ss = Ss + 1` |
+| Event | State change | Passenger event log |
+|---|---|---|
+| `Run` | `Qc=0, Sc=N_DESKS, Qs=0, Ss=N_SCANNERS` | — |
+| `CloseAdmissions` | Ends admissions at `H` | — |
+| `Arrival` | `Qc = Qc + 1` | `ARRIVAL` |
+| `StartCheckin` | `Qc = Qc - 1, Sc = Sc - 1` | `START_CHECKIN` |
+| `EndCheckin` | `Sc = Sc + 1, Qs = Qs + 1` | `END_CHECKIN` |
+| `StartSecurity` | `Qs = Qs - 1, Ss = Ss - 1` | `START_SECURITY` |
+| `EndSecurity` (= `Departure`) | `Ss = Ss + 1` | `DEPARTURE` |
 
 ## Edges (arrows)
 
 | Source → Target | Delay | Condition |
 |---|---|---|
-| `Run` → `Arrival` | 0 | – |
-| `Arrival` → `Arrival` | `tA` | [t < OPEN_TIME] (arrivals stop at minute 1440) |
+| `Run` → `CloseAdmissions` | `H` | Always |
+| `Run` → `Arrival` | `tA` | `tA < H` |
+| `Arrival` → `Arrival` | `tA` | `t + tA < H` |
 | `Arrival` → `StartCheckin` | 0 | [Sc > 0] |
 | `StartCheckin` → `EndCheckin` | `tC` | – |
 | `EndCheckin` → `StartCheckin` | 0 | [Qc > 0] |
@@ -42,27 +49,6 @@ Owner: Lane C (drawing), Lane A (consistency check against the model).
 | `StartSecurity` → `EndSecurity` | `tS` | – |
 | `EndSecurity` → `StartSecurity` | 0 | [Qs > 0] |
 
-**Terminating event E:** `t ≥ OPEN_TIME` and `Qc = 0, Sc = N_DESKS, Qs = 0, Ss = N_SCANNERS` (queues empty, all desks and scanners idle) – the simulation ends when the system is empty.
+The admission check uses the proposed arrival time. It therefore rejects a proposed arrival exactly at `H`. A service start at zero delay takes the passenger at the head of the corresponding FIFO queue. SimPy resource releases and queued requests implement both return edges.
 
-## ASCII sketch
-
-```
-                tA [t < OPEN_TIME]
-               +-----+
-               |     |
-               v     |
- (Run) ----> (Arrival) ---[Sc>0]---> (StartCheckin) ----tC----> (EndCheckin)
-                                          ^                       |    |
-                                          |        [Qc>0]         |    |
-                                          +-----------------------+    |
-                                                                       |
-                  +----------------------[Ss>0]------------------------+
-                  |
-                  v
-          (StartSecurity) ----tS----> (EndSecurity / Departure)
-                  ^                            |
-                  |           [Qs>0]           |
-                  +----------------------------+
-```
-
-Drawing tip: draw.io / diagrams.net or Graphviz (`dot`). Write the delay (`tA`, `tC`, `tS`) on each edge and the condition (`[Sc>0]` etc.) on dashed/conditional edges; add the state change under each node.
+With the normal uncapped model, the run ends when admissions have closed and both queues and service stations are empty. If the terminal is already empty at `H`, closure triggers termination. Otherwise the final departure triggers it. The closure and termination controls are outside the passenger event log.
