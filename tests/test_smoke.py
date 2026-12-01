@@ -6,8 +6,6 @@ Run (from the repo root):  python -m pytest -q
 import os
 import sys
 
-import pytest
-
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from airport_sim import analysis, animation, model, monitor, plots  # noqa: E402,F401
@@ -41,15 +39,6 @@ def test_metric_keys():
     assert "avg_delay_checkin" in monitor.METRIC_KEYS
 
 
-def _implemented() -> bool:
-    try:
-        model.run_simulation(Config(OPEN_TIME=30), seed=1)
-        return True
-    except NotImplementedError:
-        return False
-
-
-@pytest.mark.skipif(not _implemented(), reason="model not implemented yet (Lane A)")
 def test_single_run():
     run = model.run_simulation(Config(OPEN_TIME=60), seed=42)
     assert run.num_served > 0

@@ -1,26 +1,21 @@
-"""Unit tests for animation.py (Lane C), using fake event logs.
-
-The real model is not ready yet, so the tests use
-  * a hand-written event_log with known states, and
-  * a small SimPy tandem queue (test fixture only, not the project model)
-    that writes an event_log in the same format as model.RunResult.
+"""Check Lane C replay using a hand-written log and the production SimPy model.
 
 Run (from the repo root):  python -m pytest -q
 """
 
 import os
-import random
 import sys
+from collections import Counter
+from pathlib import Path
 
 import pytest
-import simpy
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from airport_sim import animation  # noqa: E402
+from airport_sim import animation, monitor  # noqa: E402
 from airport_sim.config import Config  # noqa: E402
-from airport_sim.model import (EV_ARRIVAL, EV_DEPARTURE, EV_END_CHECKIN,  # noqa: E402
-                               EV_START_CHECKIN, EV_START_SECURITY, RunResult)
+from airport_sim.model import (EVENT_NAMES, EV_ARRIVAL, EV_DEPARTURE, EV_END_CHECKIN,  # noqa: E402
+                               EV_START_CHECKIN, EV_START_SECURITY, RunResult, run_simulation)
 
 
 def hand_run():
@@ -45,45 +40,6 @@ def hand_run():
     ]
     cfg = Config(N_DESKS=2, N_SCANNERS=1, OPEN_TIME=2.0)
     return RunResult(config=cfg, seed=0, event_log=log, sim_end_time=10.0)
-
-
-def simpy_run(cfg: Config, seed: int) -> RunResult:
-    """Small tandem queue that fills event_log like the real model will."""
-    rng = random.Random(seed)
-    env = simpy.Environment()
-    desks = simpy.Resource(env, cfg.N_DESKS)
-    scanners = simpy.Resource(env, cfg.N_SCANNERS)
-    res = RunResult(config=cfg, seed=seed)
-
-    def log(pid, name):
-        res.event_log.append((env.now, pid, name))
-
-    def passenger(pid):
-        log(pid, EV_ARRIVAL)
-        with desks.request() as req:
-            yield req
-            log(pid, EV_START_CHECKIN)
-            yield env.timeout(rng.expovariate(1 / cfg.CHECKIN_MEAN))
-        log(pid, EV_END_CHECKIN)
-        with scanners.request() as req:
-            yield req
-            log(pid, EV_START_SECURITY)
-            yield env.timeout(rng.expovariate(1 / cfg.SECURITY_MEAN))
-        log(pid, EV_DEPARTURE)
-
-    def arrivals():
-        pid = 0
-        while True:
-            yield env.timeout(rng.expovariate(1 / cfg.ARRIVAL_MEAN))
-            if env.now > cfg.OPEN_TIME:
-                return
-            pid += 1
-            env.process(passenger(pid))
-
-    env.process(arrivals())
-    env.run()
-    res.sim_end_time = env.now
-    return res
 
 
 def test_state_at_hand_example():
@@ -129,7 +85,7 @@ def test_unsorted_log_and_bad_events():
 @pytest.mark.parametrize("desks,scanners", [(3, 2), (5, 3), (5, 4)])
 def test_state_consistent_with_simpy_log(desks, scanners):
     cfg = Config(N_DESKS=desks, N_SCANNERS=scanners, OPEN_TIME=240)
-    run = simpy_run(cfg, seed=42)
+    run = run_simulation(cfg, seed=42)
     n_arrived = sum(e[2] == EV_ARRIVAL for e in run.event_log)
     rep = animation._Replayer(run)
     t = 0.0
@@ -149,12 +105,12 @@ def test_state_consistent_with_simpy_log(desks, scanners):
         assert in_sys + s["departed"] == arrived
         t += 1.0
     final = animation.state_at(run, run.sim_end_time)
-    assert final["departed"] == n_arrived
+    assert final["departed"] == n_arrived == run.num_served
 
 
 def test_animate_writes_gif(tmp_path):
     out = tmp_path / "sub" / "anim.gif"
-    run = simpy_run(Config(N_DESKS=3, N_SCANNERS=2, OPEN_TIME=60), seed=1)
+    run = run_simulation(Config(N_DESKS=3, N_SCANNERS=2, OPEN_TIME=60), seed=1)
     assert animation.animate(run, str(out), step=2.0, fps=10, max_time=40) == str(out)
     from PIL import Image
     with Image.open(out) as img:
@@ -163,10 +119,12 @@ def test_animate_writes_gif(tmp_path):
 
 def test_animate_long_queue(tmp_path):
     # unstable security (2 scanners): queue longer than MAX_DOTS -> "+k" label path
-    run = simpy_run(Config(N_DESKS=5, N_SCANNERS=2, OPEN_TIME=300), seed=3)
-    rep = animation._Replayer(run)
-    rep.advance(300)
-    assert len(rep.queue_security) > animation.MAX_DOTS
+    run = run_simulation(Config(N_DESKS=5, N_SCANNERS=2, OPEN_TIME=300), seed=3)
+    length = len(animation.state_at(run, 300)["queue_security"])
+    assert length > animation.MAX_DOTS
+    fig, render = animation._replay_figure(run)
+    render(300)
+    assert f"+{length - animation.MAX_DOTS} more waiting" in _labels(fig)
     animation.animate(run, str(tmp_path / "long.gif"), step=50.0, max_time=300)
 
 
@@ -183,13 +141,95 @@ def test_animate_keeps_backend_and_shows_end(tmp_path):
     from PIL import Image
     with Image.open(tmp_path / "h.gif") as img:
         assert img.n_frames == 4  # t = 0, 4, 8, and the end time 10
+        img.seek(img.n_frames - 1)
+        assert img.info["duration"] >= 900
 
 
 def test_empty_event_log_with_passengers_is_an_error():
-    run = simpy_run(Config(OPEN_TIME=30), seed=1)
-    run.system_times = [1.0, 2.0]   # passengers served ...
-    run.event_log = []              # ... but LOG_EVENTS was off
+    run = run_simulation(Config(OPEN_TIME=30, LOG_EVENTS=False), seed=1)
+    assert run.num_served > 0
     with pytest.raises(ValueError, match="LOG_EVENTS"):
         animation.state_at(run, 10.0)
     with pytest.raises(ValueError, match="LOG_EVENTS"):
         animation.animate(run, "unused.gif")
+
+
+def _labels(fig):
+    return [text.get_text() for text in fig.axes[0].texts]
+
+
+def test_frame_counts_all_real_events_including_between_samples():
+    run = run_simulation(Config(OPEN_TIME=60), seed=42)
+    rep = animation._Replayer(run)
+    totals = Counter()
+    previous = -1.0
+    for t in (0, 5, 15, 45, 60, run.sim_end_time):
+        changes = rep.advance(t)
+        assert changes == Counter(name for time, _, name in run.event_log if previous < time <= t)
+        totals.update(changes)
+        previous = t
+    assert totals == dict.fromkeys(EVENT_NAMES, run.num_served)
+    assert rep.arrived == rep.departed == run.num_served
+
+
+def test_full_baseline_replay_matches_exact_monitor_at_every_event():
+    run = run_simulation(Config(), seed=42)
+    rep = animation._Replayer(run)
+    for t, qc, qs, bc, bs in monitor.event_states(run):
+        rep.advance(t)
+        state = rep.state()
+        assert len(state["queue_checkin"]) == qc
+        assert len(state["queue_security"]) == qs
+        assert sum(pid is not None for pid in state["desks"]) == bc
+        assert sum(pid is not None for pid in state["scanners"]) == bs
+        assert rep.arrived - rep.departed == qc + qs + bc + bs
+    assert rep.departed == run.num_served
+
+
+def test_render_shows_strict_closure_and_drained_terminal():
+    fig, render = animation._replay_figure(hand_run())
+    render(1)
+    assert "Admissions open" in _labels(fig)
+    assert "2/2 busy" in _labels(fig)
+    render(2)
+    assert "Closed · draining" in _labels(fig)
+    assert "2.00 min" in _labels(fig)
+    assert "3 in terminal" in _labels(fig)
+    render(10)
+    assert "Terminal empty" in _labels(fig)
+    assert "0 in terminal" in _labels(fig)
+    assert "0/1 busy" in _labels(fig)
+
+
+@pytest.mark.parametrize(("kwargs", "name"), [
+    ({"step": 0}, "step"), ({"fps": float("inf")}, "fps"),
+    ({"max_time": -1}, "max_time"), ({"out_path": "unused.mp4"}, "out_path"),
+])
+def test_invalid_export_parameters(kwargs, name):
+    with pytest.raises(ValueError, match=name):
+        animation.animate(hand_run(), **kwargs)
+
+
+def test_export_keeps_previous_output_if_replay_fails(tmp_path):
+    filepath = tmp_path / "verified.gif"
+    run = hand_run()
+    animation.animate(run, filepath, step=5, fps=10)
+    verified = filepath.read_bytes()
+    run.event_log.insert(0, (0, 1, "TELEPORT"))
+    with pytest.raises(ValueError, match="unknown event"):
+        animation.animate(run, filepath, step=5, fps=10)
+    assert filepath.read_bytes() == verified
+    assert list(tmp_path.iterdir()) == [filepath]
+
+
+def test_event_graph_contains_production_events_and_exclusive_horizon():
+    from PIL import Image
+
+    graph_dir = Path(__file__).resolve().parents[1] / "docs" / "event_graph"
+    source = (graph_dir / "event_graph.dot").read_text(encoding="utf-8")
+    assert all(f">{name}</FONT>" in source for name in EVENT_NAMES)
+    assert "Run -> CloseAdmissions" in source
+    assert "[tA < H]" in source and "[t + tA < H]" in source
+    with Image.open(graph_dir / "event_graph.png") as graph:
+        assert graph.format == "PNG"
+        graph.verify()

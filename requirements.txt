@@ -6,4 +6,3 @@ pandas>=2.0
 jupyter>=1.0
 pillow>=9.0        # for saving GIFs with matplotlib (PillowWriter)
 pytest>=7.0
-# pygame>=2.5      # optional: live animation (bonus)

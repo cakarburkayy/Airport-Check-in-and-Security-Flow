@@ -21,6 +21,8 @@ from __future__ import annotations
 import math
 import statistics
 from dataclasses import dataclass
+from functools import lru_cache
+from itertools import combinations, product
 from typing import TYPE_CHECKING, Callable, NamedTuple, Sequence
 
 from .config import Config, EXPERIMENTS, config_for
@@ -30,8 +32,7 @@ from .monitor import METRIC_KEYS, summarize
 if TYPE_CHECKING:
     import pandas as pd
 
-# Metrics for which the project asks for confidence intervals and n*
-# (mean delay in each queue).
+# Precision-target metrics. The factorial analysis covers all METRIC_KEYS.
 DELAY_METRICS = ("avg_delay_checkin", "avg_delay_security")
 
 
@@ -43,21 +44,23 @@ class CIResult(NamedTuple):
     upper: float
 
 
+@lru_cache(maxsize=4096)
 def _t_quantile(confidence: float, df: int) -> float:
     """t_{df, 1-alpha/2} with alpha = 1 - confidence."""
     from scipy import stats
 
-    return float(stats.t.ppf(1 - (1 - confidence) / 2, df))
+    if not 0 < confidence < 1:
+        raise ValueError("confidence must be between 0 and 1")
+    return float(stats.t.isf((1 - confidence) / 2, df))
 
 
 def _clean(data: Sequence[float]) -> list[float]:
-    """Floats of data; at least 2 values and no NaN (a NaN would make every
-    statistic NaN without an error)."""
+    """Convert to floats and require at least two finite observations."""
     data = [float(x) for x in data]
     if len(data) < 2:
         raise ValueError(f"need at least 2 observations, got {len(data)}")
-    if any(math.isnan(x) for x in data):
-        raise ValueError("data contains NaN; check summarize() for empty runs")
+    if any(not math.isfinite(x) for x in data):
+        raise ValueError("data contains NaN or infinity")
     return data
 
 
@@ -106,8 +109,10 @@ def required_replications(data: Sequence[float], beta: float,
     """
     data = _clean(data)
     n = len(data)
-    if beta <= 0:
-        raise ValueError(f"beta must be positive, got {beta}")
+    if not math.isfinite(beta) or beta <= 0:
+        raise ValueError(f"beta must be finite and positive, got {beta}")
+    if max_n < 2:
+        raise ValueError("max_n must be at least 2")
     s2 = statistics.variance(data)
     for i in range(n, max(n, max_n) + 1):
         if _t_quantile(confidence, i - 1) * math.sqrt(s2 / i) <= beta:
@@ -136,6 +141,8 @@ def replicate(config: Config, n: int | None = None,
     import pandas as pd
 
     n = config.NUM_REPLICATIONS if n is None else n
+    if n < 0 or start < 0:
+        raise ValueError("n and start must be non-negative")
     rows = []
     for r in range(start, start + n):
         seed = config.RANDOM_SEED + r
@@ -172,6 +179,8 @@ class ExperimentResults:
         Rows with replication < n0 are the initial runs, the rest are extras.
     summary: one row per (experiment, metric) with
         * the CI from the n0 initial runs (*_n0),
+        * absolute_beta and its pilot n*, or an estimate if it exceeds the cap,
+        * beta and beta_rule for the target actually used,
         * n_star_metric: n* for that metric, or <NA> if beta cannot be reached
           within max_n (then n_star_reached is False and n_star_estimate holds
           an upper bound for the real n*),
@@ -182,6 +191,36 @@ class ExperimentResults:
     """
     replications: "pd.DataFrame"
     summary: "pd.DataFrame"
+
+
+def _plan_precision(data, mean, metric, cfg, beta, confidence, max_n):
+    """Estimate n* for the absolute target and apply the permitted fallback."""
+    try:
+        absolute_n = required_replications(data, beta, confidence, max_n)
+        return {
+            "absolute_n_star": absolute_n, "absolute_n_star_estimate": absolute_n,
+            "beta": beta, "beta_rule": "absolute", "n_star_metric": absolute_n,
+            "n_star_estimate": absolute_n,
+        }
+    except BetaNotReachedError as err:
+        absolute_estimate = err.n_estimate
+
+    plan = {
+        "absolute_n_star": None, "absolute_n_star_estimate": absolute_estimate,
+        "beta": beta, "beta_rule": "absolute", "n_star_metric": None,
+        "n_star_estimate": absolute_estimate,
+    }
+    fraction = cfg.SECURITY_RELATIVE_ERROR
+    if (metric == "avg_delay_security" and cfg.N_SCANNERS in (2, 3)
+            and fraction is not None and mean > 0):
+        relative_beta = fraction * mean
+        plan.update(beta=relative_beta, beta_rule="relative_security")
+        try:
+            relative_n = required_replications(data, relative_beta, confidence, max_n)
+            plan.update(n_star_metric=relative_n, n_star_estimate=relative_n)
+        except BetaNotReachedError as err:
+            plan["n_star_estimate"] = err.n_estimate
+    return plan
 
 
 def run_experiments(experiments: list[dict] = EXPERIMENTS,
@@ -203,9 +242,11 @@ def run_experiments(experiments: list[dict] = EXPERIMENTS,
         3. n_star - n0 extra replications (seeds continue from RANDOM_SEED + n0)
         4. CIs recomputed from all n_star replications
 
-    If beta cannot be reached within max_n for a metric, max_n replications
-    are run and the summary marks it (n_star_reached False, n_star <NA>), so
-    the capped count is never reported as n*.
+    If the absolute target exceeds the cap, only security delay in two- or
+    three-scanner scenarios can use SECURITY_RELATIVE_ERROR times its pilot
+    mean. If the selected target is still beyond the cap, the cap is reported
+    as n_runs and n_star is missing. The final intervals re-estimate variance
+    and are checked against beta separately from the pilot-based decision.
 
     n0, beta, confidence and max_n default to base.NUM_REPLICATIONS,
     base.TARGET_ERROR, base.CONFIDENCE_LEVEL and base.MAX_REPLICATIONS.
@@ -217,23 +258,28 @@ def run_experiments(experiments: list[dict] = EXPERIMENTS,
     beta = base.TARGET_ERROR if beta is None else beta
     confidence = base.CONFIDENCE_LEVEL if confidence is None else confidence
     max_n = base.MAX_REPLICATIONS if max_n is None else max_n
+    if n0 < 2 or not experiments or not metrics:
+        raise ValueError("need at least two pilot runs, one experiment and one metric")
+    if len({exp["name"] for exp in experiments}) != len(experiments):
+        raise ValueError("experiment names must be unique")
 
     all_reps, summary_rows = [], []
     for exp in experiments:
         cfg = config_for(exp, base)
+        fraction = cfg.SECURITY_RELATIVE_ERROR
+        if fraction is not None and not 0 < fraction < 1:
+            raise ValueError("SECURITY_RELATIVE_ERROR must be between 0 and 1, or None")
         df = replicate(cfg, n0, sim_fn=sim_fn, summarize_fn=summarize_fn)
 
         ci_n0 = {m: confidence_interval(df[m], confidence) for m in metrics}
-        n_star_by_metric, estimate_by_metric = {}, {}
-        for m in metrics:
-            try:
-                n_star_by_metric[m] = required_replications(df[m], beta, confidence, max_n)
-            except BetaNotReachedError as err:
-                n_star_by_metric[m] = None
-                estimate_by_metric[m] = err.n_estimate
-        reached = all(v is not None for v in n_star_by_metric.values())
-        n_star = max(n_star_by_metric.values()) if reached else None
-        n_runs = n_star if reached else max(max_n, n0)
+        plans = {
+            metric: _plan_precision(df[metric], ci_n0[metric].mean, metric,
+                                    cfg, beta, confidence, max_n)
+            for metric in metrics
+        }
+        counts = [plan["n_star_metric"] for plan in plans.values()]
+        n_star = None if None in counts else max(counts)
+        n_runs = max(max_n, n0) if n_star is None else n_star
 
         if n_runs > n0:
             extra = replicate(cfg, n_runs - n0, sim_fn=sim_fn,
@@ -242,6 +288,7 @@ def run_experiments(experiments: list[dict] = EXPERIMENTS,
 
         for m in metrics:
             final = confidence_interval(df[m], confidence)
+            plan = plans[m]
             summary_rows.append({
                 "experiment": exp["name"],
                 "N_DESKS": cfg.N_DESKS,
@@ -252,9 +299,9 @@ def run_experiments(experiments: list[dict] = EXPERIMENTS,
                 "half_width_n0": ci_n0[m].half_width,
                 "lower_n0": ci_n0[m].lower,
                 "upper_n0": ci_n0[m].upper,
-                "n_star_metric": n_star_by_metric[m],
-                "n_star_reached": n_star_by_metric[m] is not None,
-                "n_star_estimate": estimate_by_metric.get(m, n_star_by_metric[m]),
+                "absolute_beta": beta,
+                **plan,
+                "n_star_reached": plan["n_star_metric"] is not None,
                 "n_star": n_star,
                 "n_runs": n_runs,
                 "mean_final": final.mean,
@@ -263,7 +310,7 @@ def run_experiments(experiments: list[dict] = EXPERIMENTS,
                 "upper_final": final.upper,
                 # S^2 is re-estimated with n_runs runs, so beta may still be
                 # missed slightly; this flag makes that visible.
-                "beta_met": final.half_width <= beta,
+                "beta_met": final.half_width <= plan["beta"],
             })
 
         df.insert(0, "N_SCANNERS", cfg.N_SCANNERS)
@@ -272,9 +319,115 @@ def run_experiments(experiments: list[dict] = EXPERIMENTS,
         all_reps.append(df)
 
     summary = pd.DataFrame(summary_rows)
-    for col in ("n_star_metric", "n_star", "n_star_estimate"):
+    for col in ("absolute_n_star", "absolute_n_star_estimate",
+                "n_star_metric", "n_star", "n_star_estimate"):
         summary[col] = summary[col].astype("Int64")  # None -> <NA>
     return ExperimentResults(
         replications=pd.concat(all_reps, ignore_index=True),
         summary=summary,
     )
+
+
+def scenario_intervals(replications: "pd.DataFrame", metrics: Sequence[str] = METRIC_KEYS,
+                       confidence: float = Config.CONFIDENCE_LEVEL) -> "pd.DataFrame":
+    """Report all scenario means and t intervals, and observed queue records."""
+    import pandas as pd
+
+    peak_metrics = {"max_queue_checkin", "max_queue_security"}
+    tables = []
+    factors = ["experiment", "N_DESKS", "N_SCANNERS"]
+    for (experiment, desks, scanners), runs in replications.groupby(factors, sort=False):
+        table = ci_table(runs, metrics, confidence)
+        table["observed_max"] = [runs[m].max() if m in peak_metrics else None for m in metrics]
+        tables.append(table.reset_index().assign(
+            experiment=experiment, N_DESKS=desks, N_SCANNERS=scanners,
+        ))
+    if not tables:
+        raise ValueError("at least one scenario is required")
+    return pd.concat(tables, ignore_index=True)[
+        factors + ["metric", "n", "mean", "half_width", "lower", "upper", "observed_max"]
+    ]
+
+
+def _matched_metrics(scenarios, metrics):
+    """Align scenarios on their shared replication IDs and verify equal seeds."""
+    frames = [scenario.set_index("replication") for scenario in scenarios]
+    common = frames[0].index
+    for frame in frames:
+        if not frame.index.is_unique:
+            raise ValueError("duplicate replication IDs within a scenario")
+        if frame.index.hasnans or frame["seed"].isna().any() or not frame["seed"].is_unique:
+            raise ValueError("replication IDs and seeds must be present and seeds must be unique")
+        common = common.intersection(frame.index)
+    if len(common) < 2:
+        raise ValueError("at least two shared replications are required for a paired interval")
+
+    ordered = common.sort_values()
+    matched = [frame.loc[ordered] for frame in frames]
+    seeds = matched[0]["seed"].to_numpy()
+    if any((frame["seed"].to_numpy() != seeds).any() for frame in matched[1:]):
+        raise ValueError("paired replications must have matching seeds")
+    return [frame[list(metrics)] for frame in matched]
+
+
+def paired_scenario_comparisons(
+    replications: "pd.DataFrame",
+    metrics: Sequence[str] = METRIC_KEYS,
+    confidence: float = Config.CONFIDENCE_LEVEL,
+) -> "pd.DataFrame":
+    """Report paired t intervals for scenario A minus scenario B for every pair."""
+    import pandas as pd
+
+    tables = []
+    for (name_a, runs_a), (name_b, runs_b) in combinations(
+        replications.groupby("experiment", sort=False), 2
+    ):
+        matched_a, matched_b = _matched_metrics((runs_a, runs_b), metrics)
+        intervals = ci_table(matched_a - matched_b, metrics, confidence).reset_index()
+        tables.append(intervals.assign(experiment_a=name_a, experiment_b=name_b))
+    if not tables:
+        raise ValueError("at least two scenarios are required")
+    return pd.concat(tables, ignore_index=True)[
+        ["experiment_a", "experiment_b", "metric", "n", "mean", "half_width", "lower", "upper"]
+    ]
+
+
+def factorial_effects(
+    replications: "pd.DataFrame",
+    metrics: Sequence[str] = METRIC_KEYS,
+    confidence: float = Config.CONFIDENCE_LEVEL,
+) -> "pd.DataFrame":
+    """Report two-level effects and t intervals from four-way matched contrasts.
+
+    Supply only the four factorial cells. Within a shared replication, each
+    main effect is high minus low averaged over the other factor. The usual
+    two-level interaction effect is half the difference between simple effects.
+    """
+    import pandas as pd
+
+    cells = {
+        cell: runs
+        for cell, runs in replications.groupby(["N_DESKS", "N_SCANNERS"], sort=True)
+    }
+    desks = sorted({desk for desk, _ in cells})
+    scanners = sorted({scanner for _, scanner in cells})
+    combinations_2x2 = list(product(desks, scanners))
+    if len(desks) != 2 or len(scanners) != 2 or set(cells) != set(combinations_2x2):
+        raise ValueError("provide the four cells of a complete 2x2 factorial design")
+    low_low, low_high, high_low, high_high = _matched_metrics(
+        [cells[cell] for cell in combinations_2x2], metrics
+    )
+    desks_at_low_scanners = high_low - low_low
+    desks_at_high_scanners = high_high - low_high
+    contrasts = {
+        "desks": (desks_at_low_scanners + desks_at_high_scanners) / 2,
+        "scanners": ((low_high - low_low) + (high_high - high_low)) / 2,
+        "desks_x_scanners": (desks_at_high_scanners - desks_at_low_scanners) / 2,
+    }
+    tables = [
+        ci_table(values, metrics, confidence).reset_index().assign(effect=effect)
+        for effect, values in contrasts.items()
+    ]
+    return pd.concat(tables, ignore_index=True)[
+        ["effect", "metric", "n", "mean", "half_width", "lower", "upper"]
+    ]

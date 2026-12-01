@@ -47,6 +47,9 @@ class Config:
     LOG_EVENTS: bool = True        # whether to fill event_log (for the animation)
     VERBOSE: bool = False          # if True, print events to the screen
 
+    # Fallback for overloaded security only, if the absolute target exceeds the cap.
+    SECURITY_RELATIVE_ERROR: float | None = 0.05  # fraction of the pilot mean
+
     def with_overrides(self, **kwargs) -> "Config":
         """Returns a modified copy, e.g. cfg.with_overrides(N_DESKS=3)."""
         return replace(self, **kwargs)

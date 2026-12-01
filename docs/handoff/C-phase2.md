@@ -2,7 +2,7 @@
 
 File name: `docs/handoff/C-phase2.md`
 
-> Draft written early (29 Nov), before the real model existed. Update "What I checked" and the TODO list once the GIF from the real model is done.
+> These notes record the Phase 2 prototype. The Stage C follow-up at the end of this file describes the current replay and verified output.
 
 ## Done
 
@@ -63,3 +63,18 @@ animation.animate(run, out_path="results/animation.gif", step=5.0, fps=15)
 - **Merging into the main notebook:** the draft runs from `notebooks/drafts/`. In `notebooks/Airport_Checkin_Security.ipynb`, `../../src` → `../src` and `../../results` → `../results`; remove the `_demo_model` import and `sys.path.insert(0, '.')`.
 - The demo run takes `sim_end_time` from the last departure, like the real model should. The demo GIF is not a result and must not be described as one.
 - Ceren's Phase 1 event graph work (`docs/event_graph/`) goes on the same branch `lane-c/design`. Pull before you continue.
+
+## Stage C follow-up
+
+The Lane C draft now contains Sections 2, 3 and 9. Sections 2–3 reuse the team's concept and Graphviz drawing. The graph shows closure at the admission horizon and checks each proposed arrival time against the exclusive cutoff. Initialization, closure and termination are outside the passenger event log.
+
+Section 9 imports the production SimPy model directly. A terminal frame shows counts for every event type since the previous frame, queue lengths and overflow, resource occupancy and passenger IDs, admission status, and the simulation clock. The final frame shows the exact run end. The temporary draft model and its fallback tests have been retired. The regular animation tests now exercise the production simulator.
+
+The baseline with seed 42 records 4,790 passenger events and serves all 958 passengers. The GIF replay has 326 frames and runs for 33.5 seconds with a one-second final frame. There are 109 passengers in the terminal at closure and zero at the end. PNG rendering uses Graphviz. GIF encoding uses Matplotlib and Pillow, both in the project's Python requirements.
+
+From the repository root, run the Lane C draft in Jupyter or execute it with nbconvert to regenerate and embed the GIF.
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q --basetemp .venv/pytest-stage-c
+.\.venv\Scripts\python.exe -m nbconvert --to notebook --execute notebooks/drafts/lane-c.ipynb --output stage-c-executed.ipynb --output-dir results
+```

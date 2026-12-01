@@ -14,6 +14,7 @@ import statistics
 import sys
 
 import numpy as np
+import pandas as pd
 import pytest
 from scipy import stats
 
@@ -313,3 +314,152 @@ def test_run_experiments_summary_columns_when_reached():
     assert s["n_star_reached"].all()
     assert (s["n_runs"] == s["n_star"]).all()
     assert (s["n_star_estimate"] == s["n_star_metric"]).all()
+
+
+@pytest.mark.parametrize("confidence", [0, 1, math.nan])
+def test_invalid_confidence_is_rejected(confidence):
+    with pytest.raises(ValueError, match="confidence"):
+        analysis.confidence_interval([1, 2], confidence=confidence)
+
+
+def test_infinite_observations_and_tolerance_are_rejected():
+    with pytest.raises(ValueError, match="infinity"):
+        analysis.confidence_interval([1, math.inf])
+    with pytest.raises(ValueError, match="finite and positive"):
+        analysis.required_replications([1, 2], beta=math.inf)
+
+
+def _queue_delays(run, spread=10, extra_spread=None):
+    r = run.seed - run.config.RANDOM_SEED
+    if r >= run.config.NUM_REPLICATIONS and extra_spread is not None:
+        spread = extra_spread
+    delay = 100 + (-1) ** r * spread
+    return {key: delay for key in analysis.DELAY_METRICS}
+
+
+def test_fallback_only_for_security_when_absolute_target_is_over_cap():
+    sim = FakeSim()
+    cfg = Config(NUM_REPLICATIONS=4, MAX_REPLICATIONS=30)
+    result = analysis.run_experiments(
+        [EXPERIMENTS[i] for i in [0, 1, 2]], base=cfg, sim_fn=sim,
+        summarize_fn=_queue_delays,
+    )
+    rows = result.summary
+    relative = rows[rows["beta_rule"] == "relative_security"]
+    assert list(relative["experiment"]) == ["baseline_D5_S3", "D3_S2"]
+    assert (relative["metric"] == "avg_delay_security").all()
+    assert (relative["beta"] == 5).all()
+    assert relative["absolute_n_star"].isna().all()
+    assert (relative["absolute_n_star_estimate"] > cfg.MAX_REPLICATIONS).all()
+    assert (relative["n_star_metric"] < cfg.MAX_REPLICATIONS).all()
+    assert (~rows.loc[rows["beta_rule"] == "absolute", "n_star_reached"]).all()
+
+    enough = analysis.run_experiments(
+        EXPERIMENTS[:1], base=cfg, beta=30, sim_fn=FakeSim(), summarize_fn=_queue_delays,
+    ).summary
+    assert (enough["beta_rule"] == "absolute").all()
+    assert enough["n_star_reached"].all()
+
+
+def test_relative_target_cap_is_reported_without_fabricating_n_star():
+    cfg = Config(NUM_REPLICATIONS=4, MAX_REPLICATIONS=30)
+    result = analysis.run_experiments(
+        EXPERIMENTS[:1], base=cfg, sim_fn=FakeSim(),
+        summarize_fn=lambda run: _queue_delays(run, spread=80),
+    )
+    row = result.summary.query("metric == 'avg_delay_security'").iloc[0]
+    assert row["beta_rule"] == "relative_security" and row["beta"] == 5
+    assert not row["n_star_reached"] and not row["beta_met"]
+    assert pd.isna(row["n_star_metric"]) and pd.isna(row["n_star"])
+    assert row["n_star_estimate"] > row["n_runs"] == 30
+    assert len(result.replications) == 30
+
+
+def test_final_variance_can_miss_beta_after_pilot_count_is_reached():
+    cfg = Config(NUM_REPLICATIONS=4, MAX_REPLICATIONS=30)
+    result = analysis.run_experiments(
+        EXPERIMENTS[:1], base=cfg, sim_fn=FakeSim(), metrics=["avg_delay_security"],
+        summarize_fn=lambda run: _queue_delays(run, spread=6, extra_spread=50),
+    )
+    row = result.summary.iloc[0]
+    assert row["n_star_reached"] and not row["beta_met"]
+    assert row["n0"] < row["n_runs"] == row["n_star_metric"] < cfg.MAX_REPLICATIONS
+    assert row["half_width_final"] > row["beta"]
+
+
+def _scenario(name, desks, scanners, ids, values):
+    return pd.DataFrame({
+        "experiment": name, "N_DESKS": desks, "N_SCANNERS": scanners,
+        "replication": ids, "seed": [42 + r for r in ids], "metric_x": values,
+    })
+
+
+def test_pairing_uses_shared_ids_and_ignores_row_order_and_extra_runs():
+    a = _scenario("A", 3, 2, [2, 0, 1, 4], [12, 10, 11, 14])
+    b = _scenario("B", 3, 4, [3, 1, 2], [6, 2, 4])
+    paired = analysis.paired_scenario_comparisons(pd.concat([a, b]), ["metric_x"]).iloc[0]
+    expected = analysis.confidence_interval([9, 8])
+    assert (paired["experiment_a"], paired["experiment_b"], paired["n"]) == ("A", "B", 2)
+    assert paired[["mean", "half_width", "lower", "upper"]].tolist() == pytest.approx(expected)
+    b.loc[b["replication"] == 1, "seed"] = 100
+    with pytest.raises(ValueError, match="matching seeds"):
+        analysis.paired_scenario_comparisons(pd.concat([a, b]), ["metric_x"])
+
+
+def test_pairing_rejects_duplicate_and_insufficient_replications():
+    a = _scenario("A", 3, 2, [0, 1], [5, 6])
+    b = _scenario("B", 3, 4, [1, 2], [2, 3])
+    with pytest.raises(ValueError, match="two shared replications"):
+        analysis.paired_scenario_comparisons(pd.concat([a, b]), ["metric_x"])
+    with pytest.raises(ValueError, match="duplicate"):
+        analysis.paired_scenario_comparisons(pd.concat([a, a.iloc[:1], b]), ["metric_x"])
+
+
+def test_factorial_contrasts_use_four_way_matches_and_two_level_scale():
+    factorial = pd.concat([
+        _scenario("D5S4", 5, 4, [2, 0, 1, 3], [14, 12, 12, 98]),
+        _scenario("D3S4", 3, 4, [0, 1, 2], [6, 7, 8]),
+        _scenario("D5S2", 5, 2, [1, 0, 2, 3], [9, 8, 10, 88]),
+        _scenario("D3S2", 3, 2, [0, 1, 2], [2, 3, 4]),
+    ])
+    effects = analysis.factorial_effects(factorial, ["metric_x"]).set_index("effect")
+    expected_contrasts = {
+        "desks": [6, 5.5, 6], "scanners": [4, 3.5, 4],
+        "desks_x_scanners": [0, -0.5, 0],
+    }
+    for effect, values in expected_contrasts.items():
+        row = effects.loc[effect]
+        assert row["n"] == 3
+        assert row[["mean", "half_width", "lower", "upper"]].tolist() == pytest.approx(
+            analysis.confidence_interval(values)
+        )
+    with pytest.raises(ValueError, match="complete 2x2"):
+        analysis.factorial_effects(factorial[factorial["experiment"] != "D3S2"], ["metric_x"])
+
+
+def test_real_runs_feed_every_scenario_interval_pair_and_factorial_contrast():
+    cfg = Config(OPEN_TIME=180, TARGET_ERROR=100, LOG_EVENTS=False)
+    result = analysis.run_experiments(base=cfg)
+    replications = result.replications
+    assert len(replications) == cfg.NUM_REPLICATIONS * len(EXPERIMENTS)
+    baseline = replications[replications["experiment"] == EXPERIMENTS[0]["name"]]
+    pd.testing.assert_frame_equal(
+        baseline[["replication", "seed", *METRIC_KEYS]].reset_index(drop=True),
+        analysis.replicate(cfg),
+    )
+    for metric in analysis.DELAY_METRICS:
+        data = baseline[metric]
+        expected = stats.t.interval(0.95, len(data) - 1, loc=data.mean(), scale=stats.sem(data))
+        row = result.summary.query("experiment == @EXPERIMENTS[0]['name'] and metric == @metric")
+        assert tuple(row.iloc[0][["lower_n0", "upper_n0"]]) == pytest.approx(expected)
+
+    scenarios = analysis.scenario_intervals(replications)
+    assert len(scenarios) == 50
+    peaks = scenarios[scenarios["observed_max"].notna()]
+    assert len(peaks) == 10
+    for row in peaks.itertuples():
+        data = replications.loc[replications["experiment"] == row.experiment, row.metric]
+        assert row.observed_max == data.max()
+        assert row.mean == pytest.approx(data.mean())
+    assert len(analysis.paired_scenario_comparisons(replications)) == 100
+    assert len(analysis.factorial_effects(replications.drop(index=baseline.index))) == 30

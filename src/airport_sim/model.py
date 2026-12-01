@@ -18,8 +18,10 @@ INTERFACE CONTRACT (other team members rely on this; tell them before changing i
 
 from __future__ import annotations
 
+import math
 import random
 from dataclasses import dataclass, field
+from numbers import Integral
 
 import simpy
 
@@ -65,9 +67,9 @@ class PassengerRecord:
 class RunResult:
     """Raw outputs of a single replication (FULLY DEFINED - do not change).
 
-    The lists are filled in order of departure from the system (or in pid order);
-    checkin_delays[i], security_delays[i], system_times[i] do NOT HAVE TO belong
-    to the same passenger, but each must contain all completed passengers.
+    Records are in admission order, including any unfinished passengers when
+    SIM_TIME is set. Delay and system-time lists contain completed passengers
+    in departure order.
     """
     config: Config
     seed: int
@@ -86,7 +88,7 @@ class RunResult:
     # Event log for the animation: (time, pid, event_name) ; event_name from EVENT_NAMES
     event_log: list[tuple[float, int, str]] = field(default_factory=list)
 
-    sim_end_time: float = 0.0  # departure time of the last passenger (event E)
+    sim_end_time: float = 0.0  # closure and drainage, or an explicit SIM_TIME cap
 
     @property
     def num_served(self) -> int:
@@ -97,81 +99,111 @@ class AirportSystem:
     """Airport check-in + security system (SimPy)."""
 
     def __init__(self, config: Config, seed: int):
-        """Sets up the environment and resources.
+        """Set up the environment, resources and independent random streams."""
+        for name in ("N_DESKS", "N_SCANNERS"):
+            value = getattr(config, name)
+            if isinstance(value, bool) or not isinstance(value, Integral) or value < 1:
+                raise ValueError(f"{name} must be a positive integer")
+        for name in ("ARRIVAL_MEAN", "CHECKIN_MEAN", "SECURITY_MEAN", "DT"):
+            value = getattr(config, name)
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be finite and positive")
+        for name in ("OPEN_TIME", "SIM_TIME"):
+            value = getattr(config, name)
+            if name == "SIM_TIME" and value is None:
+                continue
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be finite and non-negative")
 
-        TODO (Lane A):
-            * self.config = config ; self.seed = seed
-            * self.rng = random.Random(seed)   # our own RNG instead of the global random
-              (alternative: global random.seed(seed); but a
-              separate RNG is recommended for reproducibility)
-            * self.env = simpy.Environment()
-            * self.desks = simpy.Resource(self.env, capacity=config.N_DESKS)
-            * self.scanners = simpy.Resource(self.env, capacity=config.N_SCANNERS)
-            * self.result = RunResult(config=config, seed=seed)
-            * self.in_system = 0      # number of passengers in the system (emptiness check)
-            * self.arrivals_done = False
-            * self.empty_event = self.env.event()  # event E: the system is empty
-        """
         self.config = config
         self.seed = seed
-        raise NotImplementedError("AirportSystem.__init__ - Lane A")
+        seed_source = random.Random(seed)
+        self.arrival_rng = random.Random(seed_source.getrandbits(128))
+        self.checkin_rng = random.Random(seed_source.getrandbits(128))
+        self.security_rng = random.Random(seed_source.getrandbits(128))
+        self.env = simpy.Environment()
+        self.desks = simpy.Resource(self.env, capacity=config.N_DESKS)
+        self.scanners = simpy.Resource(self.env, capacity=config.N_SCANNERS)
+        self.result = RunResult(config=config, seed=seed)
+        self.in_system = 0
+        self.arrivals_done = False
+        self.empty_event = self.env.event()
 
     def log(self, pid: int, event_name: str) -> None:
-        """Appends (self.env.now, pid, event_name) to event_log.
+        """Record or print a passenger event as configured."""
+        if self.config.LOG_EVENTS:
+            self.result.event_log.append((self.env.now, pid, event_name))
+        if self.config.VERBOSE:
+            print(f"{self.env.now:10.3f}  passenger {pid:5d}  {event_name}")
 
-        If config.LOG_EVENTS is False, do nothing; if VERBOSE is True, print it.
-        """
-        raise NotImplementedError("AirportSystem.log - Lane A")
+    def _finish_if_empty(self) -> None:
+        if self.arrivals_done and self.in_system == 0:
+            self.empty_event.succeed()
 
     def arrival_process(self):
-        """Passenger arrival process (SimPy process / generator).
-
-        TODO:
-            pid = 0
-            while True:
-                yield env.timeout(rng.expovariate(1 / ARRIVAL_MEAN))
-                if env.now > OPEN_TIME: break        # admission period is over
-                pid += 1 ; in_system += 1
-                env.process(self.passenger(pid))
-            arrivals_done = True
-            if the system is already empty, empty_event.succeed()
-        """
-        raise NotImplementedError("AirportSystem.arrival_process - Lane A")
-        yield  # marks this function as a generator
+        """Admit passengers in [0, OPEN_TIME) and close at OPEN_TIME exactly."""
+        closed = self.env.timeout(self.config.OPEN_TIME)
+        pid = 0
+        while True:
+            gap = self.arrival_rng.expovariate(self.config.arrival_rate)
+            if self.env.now + gap >= self.config.OPEN_TIME:
+                break
+            yield self.env.timeout(gap)
+            pid += 1
+            self.in_system += 1
+            self.env.process(self.passenger(pid))
+        yield closed
+        self.arrivals_done = True
+        self._finish_if_empty()
 
     def passenger(self, pid: int):
-        """Life cycle of a single passenger (SimPy process / generator).
+        """Process one passenger through both FIFO resources."""
+        record = PassengerRecord(pid, arrival=self.env.now)
+        self.result.records.append(record)
+        self.log(pid, EV_ARRIVAL)
+        # Draw both service needs on admission so a passenger keeps the same
+        # draws across capacity scenarios even if check-in completion order changes.
+        checkin_time = self.checkin_rng.expovariate(1 / self.config.CHECKIN_MEAN)
+        security_time = self.security_rng.expovariate(1 / self.config.SECURITY_MEAN)
 
-        TODO:
-            1. create PassengerRecord(pid, arrival=now), log(EV_ARRIVAL)
-            2. with desks.request() as req: yield req
-                 -> start_checkin, log(EV_START_CHECKIN)
-                 yield env.timeout(rng.expovariate(1 / CHECKIN_MEAN))
-                 -> end_checkin, log(EV_END_CHECKIN)
-            3. with scanners.request() as req: yield req
-                 -> start_security, log(EV_START_SECURITY)
-                 yield env.timeout(rng.expovariate(1 / SECURITY_MEAN))
-                 -> departure, log(EV_DEPARTURE)
-            4. append the record and the delays to the result lists
-            5. in_system -= 1 ; if arrivals_done and in_system == 0:
-               empty_event.succeed()   (terminating event E)
-        """
-        raise NotImplementedError("AirportSystem.passenger - Lane A")
-        yield
+        with self.desks.request() as request:
+            yield request
+            record.start_checkin = self.env.now
+            self.log(pid, EV_START_CHECKIN)
+            yield self.env.timeout(checkin_time)
+        record.end_checkin = self.env.now
+        self.log(pid, EV_END_CHECKIN)
+
+        with self.scanners.request() as request:
+            yield request
+            record.start_security = self.env.now
+            self.log(pid, EV_START_SECURITY)
+            yield self.env.timeout(security_time)
+        record.departure = self.env.now
+        self.log(pid, EV_DEPARTURE)
+
+        self.result.checkin_delays.append(record.checkin_delay)
+        self.result.security_delays.append(record.security_delay)
+        self.result.system_times.append(record.time_in_system)
+        self.in_system -= 1
+        self._finish_if_empty()
 
     def run(self) -> RunResult:
-        """Runs the simulation and returns a RunResult.
+        """Run until closure and drainage, subject to the optional time cap."""
+        from .monitor import Monitor
 
-        TODO:
-            * env.process(self.arrival_process())
-            * start Monitor(env, desks, scanners, config.DT, result)
-              (see monitor.Monitor) ; the monitor must stop when the system is empty
-            * if config.SIM_TIME is None: env.run(until=self.empty_event),
-              otherwise env.run(until=config.SIM_TIME)
-            * result.sim_end_time = env.now
-            * return self.result
-        """
-        raise NotImplementedError("AirportSystem.run - Lane A")
+        stop = self.empty_event
+        if self.config.SIM_TIME is not None:
+            stop = stop | self.env.timeout(self.config.SIM_TIME)
+        self.env.process(self.arrival_process())
+        Monitor(self.env, self.desks, self.scanners, self.config.DT,
+                self.result, stop_event=stop)
+        self.env.run(until=stop)
+        # Finish any events tied with the stop time before returning the state.
+        while self.env.peek() == self.env.now:
+            self.env.step()
+        self.result.sim_end_time = self.env.now
+        return self.result
 
 
 def run_simulation(config: Config, seed: int) -> RunResult:
